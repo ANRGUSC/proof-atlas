@@ -1,4 +1,5 @@
 """Offline integration regression. Set ELAN_TOOLCHAIN to an installed Lean pin."""
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -10,6 +11,244 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import audit_lean
+
+
+class AuditMetadataHelpers(unittest.TestCase):
+    def test_axiom_profile_and_external_packages(self):
+        self.assertEqual(audit_lean.axiom_profile([]), "Constructive (0 axioms)")
+        self.assertEqual(audit_lean.axiom_profile(["propext", "Quot.sound"]),
+                         "Standard Lean axioms (Quot.sound, propext)")
+        self.assertEqual(audit_lean.axiom_profile(["propext", "Classical.choice", "Quot.sound"]),
+                         "Standard classical axioms (Classical.choice, Quot.sound, propext)")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "lakefile.toml").write_text(
+                'name = "Example"\n[[require]]\nname = "mathlib"\n[[require]]\nname = "customlib"\n',
+                encoding="utf-8",
+            )
+            manifest = {
+                "packagesDir": ".lake/packages",
+                "packages": [
+                    {"name": "mathlib", "type": "git", "rev": "a" * 40,
+                     "url": "https://github.com/leanprover-community/mathlib4.git", "inherited": False},
+                    {"name": "batteries", "type": "git", "rev": "b" * 40,
+                     "url": "https://github.com/leanprover-community/batteries", "inherited": True},
+                    {"name": "LeanSearchClient", "type": "git", "rev": "c" * 40,
+                     "url": "https://github.com/Siddhartha-Gadgil/LeanSearchClient", "inherited": True},
+                    {"name": "customlib", "type": "git", "rev": "d" * 40,
+                     "url": "https://github.com/example/customlib", "inherited": False},
+                ],
+            }
+            (root / "lake-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            pkgs = {p["name"]: p for p in audit_lean.external_packages(root)}
+            self.assertFalse(pkgs["mathlib"]["third_party"])
+            self.assertTrue(pkgs["mathlib"]["direct"])
+            self.assertFalse(pkgs["batteries"]["third_party"])
+            self.assertFalse(pkgs["LeanSearchClient"]["third_party"])
+            self.assertTrue(pkgs["customlib"]["third_party"])
+            self.assertTrue(pkgs["customlib"]["direct"])
+
+            # A forked mathlib from a non-upstream repo is still flagged as third-party.
+            manifest["packages"][0]["url"] = "https://github.com/untrusted/mathlib4.git"
+            (root / "lake-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            forked = {p["name"]: p for p in audit_lean.external_packages(root)}
+            self.assertTrue(forked["mathlib"]["third_party"])
+
+    def test_expected_claim_type_and_theorem_info_report(self):
+        self.assertEqual(audit_lean.expected_claim_type("Statements.Main"), "Statements.Main")
+        self.assertEqual(
+            audit_lean.expected_claim_type("Statements.Main", ["Statements.A", "Statements.B"]),
+            "Statements.A → Statements.B → Statements.Main",
+        )
+        self.assertTrue(audit_lean.theorem_info_report("'main' does not depend on any axioms\nPROOF-ATLAS-DECL-KIND theorem\n", "main"))
+        with self.assertRaisesRegex(ValueError, r"must be a Lean theorem \(\.thmInfo\), found def"):
+            audit_lean.theorem_info_report("PROOF-ATLAS-DECL-KIND def\n", "main")
+        with self.assertRaisesRegex(ValueError, r"must be a Lean theorem \(\.thmInfo\), found axiom"):
+            audit_lean.theorem_info_report("PROOF-ATLAS-DECL-KIND axiom\n", "main")
+        with self.assertRaisesRegex(ValueError, r"Could not verify kernel declaration kind"):
+            audit_lean.theorem_info_report("no marker\n", "main")
+
+    def test_routine_isolation_and_prelude_checks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel in ("Prelude.lean", "Routine/Base.lean", "Routine/Glue.lean",
+                        "Statements/Main.lean", "Proofs/Main.lean"):
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("-- stub\n", encoding="utf-8")
+
+            def fake_deps(imports_by_file):
+                def _lake_json(lake, arguments, cwd, env, stdin=None):
+                    paths = [line for line in stdin.decode().splitlines() if line]
+                    return [{"imports": [
+                        {"errors": [], "result": {"imports": [{"module": m} for m in imports_by_file[p]]}}
+                        for p in paths
+                    ]}]
+                return _lake_json
+
+            clean_map = {
+                "Prelude.lean": ["Mathlib.Data.Nat.Basic"],
+                "Routine/Base.lean": ["Prelude"],
+                "Routine/Glue.lean": ["Prelude", "Routine.Base", "Mathlib.Tactic"],
+            }
+            with patch.object(audit_lean, "lake_json", side_effect=fake_deps(clean_map)):
+                mods = audit_lean.check_routine(["lake"], root, {}, routine_paths=["Routine"])
+            self.assertEqual(mods, ["Routine.Base", "Routine.Glue"])
+
+            # Routine/ importing Statements/ or Proofs/ must fail.
+            for forbidden in ("Statements.Main", "Proofs.Main"):
+                bad_map = dict(clean_map, **{"Routine/Glue.lean": ["Prelude", forbidden]})
+                with patch.object(audit_lean, "lake_json", side_effect=fake_deps(bad_map)):
+                    with self.assertRaisesRegex(ValueError, r"Routine module Routine/Glue\.lean imports " + forbidden.replace(".", r"\.")):
+                        audit_lean.check_routine(["lake"], root, {}, checked_files=["Routine/Glue.lean"])
+
+            # Prelude.lean importing a local proof module must fail.
+            bad_prelude = dict(clean_map, **{"Prelude.lean": ["Proofs.Main"]})
+            with patch.object(audit_lean, "lake_json", side_effect=fake_deps(bad_prelude)):
+                with self.assertRaisesRegex(ValueError, r"Prelude\.lean imports local modules \(Proofs\.Main\)"):
+                    audit_lean.check_routine(["lake"], root, {}, checked_files=["Routine/Base.lean"])
+
+    def test_statement_only_rejects_assumes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Contract.lean").write_text("-- stub\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "--statement-only does not accept --assumes"):
+                audit_lean.audit(SimpleNamespace(
+                    package=root, contract="Contract.lean", expected="Statements.Main",
+                    statements=["Statements"], assumes=["Statements.Lem"], statement_only=True,
+                ))
+
+    def test_count_lean_loc_ignores_comments_and_blank_lines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Statements").mkdir()
+            (root / "Statements/A.lean").write_text(
+                "-- header comment\n"
+                "\n"
+                "/- block comment\n"
+                "   /- nested comment -/\n"
+                "   still comment -/\n"
+                "def x : Nat := 1 -- inline comment\n"
+                'def msg : String := "hello"\n'
+                "   \n",
+                encoding="utf-8",
+            )
+            (root / "Proofs").mkdir()
+            (root / "Proofs/A.lean").write_text(
+                "import Statements.A\n"
+                "theorem main : x = 1 :=\n"
+                "  rfl\n",
+                encoding="utf-8",
+            )
+            (root / "lakefile.toml").write_text('name = "Ignored"\n', encoding="utf-8")
+            loc = audit_lean.count_lean_loc(root, ["Statements/A.lean", "Proofs/A.lean", "lakefile.toml"])
+            self.assertEqual(loc, 5)
+
+    def test_parse_proof_closure_and_aux_filtering(self):
+        self.assertTrue(audit_lean.is_compiler_aux("Proofs.B.main._proof_1"))
+        self.assertTrue(audit_lean.is_compiler_aux("Proofs.B.match_1"))
+        self.assertTrue(audit_lean.is_compiler_aux("Statements.MyType.casesOn"))
+        self.assertFalse(audit_lean.is_compiler_aux("_private.Proofs.B.0.helper_lem"))
+        self.assertFalse(audit_lean.is_compiler_aux("Proofs.A.main"))
+
+        rows = [
+            {"name": "Proofs.B.main", "kind": "theorem", "module": "Proofs.B", "is_prop": False},
+            {"name": "Proofs.B.main._proof_1", "kind": "theorem", "module": "Proofs.B", "is_prop": False},
+            {"name": "_private.Proofs.B.0.helper_lem", "kind": "theorem", "module": "Proofs.B", "is_prop": False},
+            {"name": "Proofs.A.main", "kind": "theorem", "module": "Proofs.A", "is_prop": False},
+            {"name": "Routine.Glue.add_zero_glue", "kind": "theorem", "module": "Routine.Glue", "is_prop": False},
+            {"name": "Statements.ThmB", "kind": "def", "module": "Statements.Main", "is_prop": True},
+            {"name": "Statements.LemA", "kind": "def", "module": "Statements.Main", "is_prop": True},
+            {"name": "Custom.Extra.Statement", "kind": "def", "module": "Custom.Extra", "is_prop": True},
+            {"name": "Statements.rate", "kind": "def", "module": "Statements.Main", "is_prop": False},
+            {"name": "Routine.Glue.scale", "kind": "def", "module": "Routine.Glue", "is_prop": False},
+            {"name": "Statements.MyType", "kind": "inductive", "module": "Statements.Main", "is_prop": False},
+            {"name": "Statements.MyType.casesOn", "kind": "recursor", "module": "Statements.Main", "is_prop": False},
+        ]
+        output = "\n".join("PROOF-ATLAS-CLOSURE " + json.dumps(r) for r in rows) + "\n"
+        parsed = audit_lean.parse_proof_closure(
+            output,
+            declaration="Proofs.B.main",
+            expected="Statements.ThmB",
+            statement_modules=["Statements.Main"],
+        )
+        self.assertEqual(parsed["used_local_theorems"], [
+            "Proofs.A.main",
+            "Routine.Glue.add_zero_glue",
+            "_private.Proofs.B.0.helper_lem",
+        ])
+        self.assertEqual(parsed["used_local_statements"], [
+            "Custom.Extra.Statement",
+            "Statements.LemA",
+        ])
+        self.assertEqual(parsed["reachable_local_theorems"], 3)
+        self.assertEqual(parsed["reachable_local_defs"], 6)
+        self.assertEqual(parsed["_reachable_modules"], ["Custom.Extra", "Proofs.A", "Proofs.B", "Routine.Glue", "Statements.Main"])
+
+        with self.assertRaisesRegex(ValueError, "Could not extract local constant closure"):
+            audit_lean.parse_proof_closure("no markers\n", "Proofs.B.main", "Statements.ThmB")
+
+
+class StaticHygieneScan(unittest.TestCase):
+    def scan(self, files, statement_files=()):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel, body in files.items():
+                path = root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(body, encoding="utf-8")
+            return audit_lean.scan_lean_hygiene(root, sorted(files), statement_files)
+
+    def test_clean_sources_comments_strings_and_field_names_pass(self):
+        files = {
+            "Statements/Main.lean": (
+                "-- unsafe #eval run_cmd notation \"x\" => 1\n"
+                "/- nested /- @[implemented_by foo] elab macro -/ still comment -/\n"
+                "open scoped BigOperators\n"
+                "structure Spec where\n"
+                "  prefix : Nat\n"
+                "  notation : String\n"
+                'def msg : String := "unsafe @[extern] #eval run_cmd"\n'
+                "def quoteChar : Char := '\"'\n"
+                "def «unsafe» : Nat := 1\n"
+                "def Statement : Prop := ∀ n : Nat, n = n\n"
+            ),
+            # Proof-local notation is permitted outside Statements/.
+            "Proofs/Main.lean": (
+                "import Statements.Main\n"
+                'local infixl:65 " ⊕ " => Nat.add\n'
+                "theorem main : Statement := fun _ => rfl\n"
+            ),
+        }
+        result = self.scan(files, statement_files={"Statements/Main.lean"})
+        self.assertEqual(result, {"checked": True, "statements_checked": True})
+
+    def test_rejects_escape_hatches_and_statement_custom_notation(self):
+        cases = [
+            ("Proofs/Bad.lean", "unsafe def bad : Nat := 0\n", False, "unsafe"),
+            ("Proofs/Bad.lean", "@[inline, implemented_by Nat.succ]\ndef f (n : Nat) := n\n", False, r"@\[implemented_by\]"),
+            ("Proofs/Bad.lean", "@[extern \"c_fn\"] opaque f : Nat → Nat\n", False, r"@\[extern\]"),
+            ("Proofs/Bad.lean", "attribute [csimp] my_eq\n", False, r"@\[csimp\]"),
+            ("Proofs/Bad.lean", "#eval IO.println \"hi\"\n", False, r"#eval"),
+            ("Proofs/Bad.lean", "run_cmd Lean.logInfo \"hi\"\n", False, r"run_cmd"),
+            ("Proofs/Bad.lean", "elab \"foo\" : command => pure ()\n", False, r"elab"),
+            ("Proofs/Bad.lean", "elab_rules | `(foo) => pure ()\n", False, r"elab_rules"),
+            ("Proofs/Bad.lean", "macro \"my_tac\" : tactic => `(tactic| rfl)\n", False, r"macro"),
+            ("Proofs/Bad.lean", "macro_rules | `(my_tac) => `(tactic| rfl)\n", False, r"macro_rules"),
+            ("Statements/Bad.lean", 'notation "ZERO" => 0\n', True, r"Statements/Bad\.lean:1: notation"),
+            ("Statements/Bad.lean", 'notation "ZERO"\n  => 0\n', True, r"Statements/Bad\.lean:1: notation"),
+            ("Statements/Bad.lean", 'local notation:50 a " ⊕ " b => a + b\n', True, r"notation"),
+            ("Statements/Bad.lean", 'infix:50 " ≈ " => Eq\n', True, r"infix"),
+            ("Statements/Bad.lean", 'scoped infixl:65 " ⊕ " => Nat.add\n', True, r"infixl"),
+            ("Statements/Bad.lean", 'infixr:65 " ⊕ " => Nat.add\n', True, r"infixr"),
+            ("Statements/Bad.lean", 'prefix:75 "!" => Nat.succ\n', True, r"prefix"),
+            ("Statements/Bad.lean", 'postfix:max "!" => Nat.succ\n', True, r"postfix"),
+        ]
+        for rel, body, is_stmt, pattern in cases:
+            with self.subTest(rel=rel, pattern=pattern):
+                stmt_files = {rel} if is_stmt else set()
+                with self.assertRaisesRegex(ValueError, pattern):
+                    self.scan({rel: body}, statement_files=stmt_files)
 
 
 @unittest.skipUnless(os.environ.get("ELAN_TOOLCHAIN"), "requires an installed pinned Lean toolchain")
@@ -349,6 +588,160 @@ class AuditClosure(unittest.TestCase):
                 package=root, contract="Contract.lean", expected="Statement", declaration="main",
                 target=["Proofs.Main"], statements=["Statements"], witness="nonempty"))
             self.assertEqual(stmt["statement"]["sha256"], closed["statement"]["sha256"])
+
+    def test_statement_metadata_noncomputable_pp_and_axioms(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pin = os.environ["ELAN_TOOLCHAIN"]
+            (root/"lean-toolchain").write_text(pin)
+            (root/"lakefile.toml").write_text('name = "Example"\n[[lean_lib]]\nname = "Statements"\n'
+                                              '[[lean_lib]]\nname = "Proofs"\n')
+            (root/"Statements").mkdir()
+            (root/"Proofs").mkdir()
+            sources = {
+                "Statements/Main.lean": (
+                    "def rate (n : Nat) : Nat := n + 1\n"
+                    "noncomputable def chosen (h : ∃ n : Nat, n > 0) : Nat := Classical.choose h\n"
+                    "def Statement : Prop := ∀ (h : ∃ n : Nat, n > 0), rate (chosen h) > chosen h\n"
+                    "def Constructive : Prop := ∀ n : Nat, rate n > n\n"
+                ),
+                "Proofs/Main.lean": (
+                    "import Statements.Main\n"
+                    "theorem main : Statement := fun h => Nat.lt_succ_self (chosen h)\n"
+                    "theorem constructive_main : Constructive := fun n => Nat.lt_succ_self n\n"
+                ),
+                "StatementContract.lean": "import Statements.Main\n",
+                "Contract.lean": "import Statements.Main\nimport Proofs.Main\n",
+            }
+            for name, body in sources.items():
+                (root/name).write_text(body, encoding="utf-8")
+            env = os.environ.copy()
+            lake = audit_lean.select_lake(root, pin, env, sys.stderr, offline=True)
+            subprocess.run([*lake, "update"], cwd=root, env=env, check=True)
+
+            stmt = audit_lean.audit(SimpleNamespace(
+                package=root, contract="StatementContract.lean", expected="Statement",
+                statements=["Statements"], statement_only=True))
+            closed = audit_lean.audit(SimpleNamespace(
+                package=root, contract="Contract.lean", expected="Statement", declaration="main",
+                target=["Proofs.Main"], statements=["Statements"]))
+            constructive = audit_lean.audit(SimpleNamespace(
+                package=root, contract="Contract.lean", expected="Constructive", declaration="constructive_main",
+                target=["Proofs.Main"], statements=["Statements"]))
+
+            self.assertEqual(stmt["statement"]["sha256"], closed["statement"]["sha256"])
+            by_name = {c["name"]: c for c in closed["statement"]["constants"]}
+            self.assertTrue(by_name["chosen"]["noncomputable"])
+            self.assertFalse(by_name["rate"]["noncomputable"])
+            self.assertIn("HAdd.hAdd", by_name["rate"]["pp_no_notation"])
+            self.assertIn("GT.gt", by_name["Statement"]["pp_no_notation"])
+            self.assertIn("Standard classical axioms", closed["axiom_profile"])
+            self.assertEqual(constructive["axiom_profile"], "Constructive (0 axioms)")
+            self.assertEqual(closed["external_packages"], [])
+            self.assertEqual(stmt["external_packages"], [])
+            self.assertEqual(stmt["hygiene"], {"checked": True, "statements_checked": True})
+            self.assertEqual(closed["hygiene"], {"checked": True, "statements_checked": True})
+
+    def test_static_hygiene_blocks_escape_hatches_and_statement_notation_before_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pin = os.environ["ELAN_TOOLCHAIN"]
+            (root/"lean-toolchain").write_text(pin)
+            (root/"lakefile.toml").write_text('name = "Example"\n[[lean_lib]]\nname = "Statements"\n'
+                                              '[[lean_lib]]\nname = "Proofs"\n')
+            (root/"Statements").mkdir()
+            (root/"Proofs").mkdir()
+            clean_stmt = "def Statement : Prop := ∀ n : Nat, n = n\n"
+            clean_proof = 'import Statements.Main\nlocal infixl:65 " ⊕ " => Nat.add\ntheorem main : Statement := fun _ => rfl\n'
+            (root/"Statements/Main.lean").write_text(clean_stmt, encoding="utf-8")
+            (root/"Proofs/Main.lean").write_text(clean_proof, encoding="utf-8")
+            (root/"Contract.lean").write_text("import Statements.Main\nimport Proofs.Main\n", encoding="utf-8")
+            env = os.environ.copy()
+            lake = audit_lean.select_lake(root, pin, env, sys.stderr, offline=True)
+            subprocess.run([*lake, "update"], cwd=root, env=env, check=True)
+            args = SimpleNamespace(package=root, contract="Contract.lean", expected="Statement",
+                                   declaration="main", target=["Proofs.Main"], statements=["Statements"])
+
+            receipt = audit_lean.audit(args)
+            self.assertEqual(receipt["hygiene"], {"checked": True, "statements_checked": True})
+
+            # Custom notation inside Statements/ is rejected before running Lake.
+            (root/"Statements/Main.lean").write_text(
+                'local notation "EQ" => Eq\ndef Statement : Prop := ∀ n : Nat, EQ n n\n', encoding="utf-8")
+            with patch.object(audit_lean, "run", side_effect=AssertionError("build should not run")):
+                with self.assertRaisesRegex(ValueError, r"Statements/Main\.lean:1: notation"):
+                    audit_lean.audit(args)
+
+            # #eval inside Proofs/ is rejected before running Lake.
+            (root/"Statements/Main.lean").write_text(clean_stmt, encoding="utf-8")
+            (root/"Proofs/Main.lean").write_text(
+                clean_proof + '#eval IO.println "side effect"\n', encoding="utf-8")
+            with patch.object(audit_lean, "run", side_effect=AssertionError("build should not run")):
+                with self.assertRaisesRegex(ValueError, r"Proofs/Main\.lean:4: #eval"):
+                    audit_lean.audit(args)
+
+    def test_conditional_assumes_routine_prelude_and_thminfo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pin = os.environ["ELAN_TOOLCHAIN"]
+            (root/"lean-toolchain").write_text(pin)
+            (root/"lakefile.toml").write_text(
+                'name = "Example"\n'
+                '[[lean_lib]]\nname = "Prelude"\n'
+                '[[lean_lib]]\nname = "Statements"\n'
+                '[[lean_lib]]\nname = "Routine"\n'
+                '[[lean_lib]]\nname = "Proofs"\n'
+            )
+            for folder in ("Statements", "Routine", "Proofs"):
+                (root/folder).mkdir()
+            sources = {
+                "Prelude.lean": "-- pure external imports only\n",
+                "Statements/Main.lean": (
+                    "import Prelude\n"
+                    "def LemA : Prop := ∀ n : Nat, n = n\n"
+                    "def ThmB : Prop := ∀ n : Nat, n + 0 = n\n"
+                ),
+                "Routine/Glue.lean": "import Prelude\ntheorem add_zero_glue (n : Nat) : n + 0 = n := Nat.add_zero n\n",
+                "Proofs/B.lean": (
+                    "import Statements.Main\nimport Routine.Glue\n"
+                    "theorem main_cond (_hA : LemA) : ThmB := fun n => add_zero_glue n\n"
+                    "theorem main_assume_true (_h : True) : ThmB := fun n => add_zero_glue n\n"
+                    "def not_a_theorem : ThmB := fun n => add_zero_glue n\n"
+                ),
+                "Contract.lean": "import Statements.Main\nimport Proofs.B\n",
+            }
+            for name, body in sources.items():
+                (root/name).write_text(body, encoding="utf-8")
+            env = os.environ.copy()
+            lake = audit_lean.select_lake(root, pin, env, sys.stderr, offline=True)
+            subprocess.run([*lake, "update"], cwd=root, env=env, check=True)
+
+            receipt = audit_lean.audit(SimpleNamespace(
+                package=root, contract="Contract.lean", expected="ThmB", declaration="main_cond",
+                target=["Proofs.B"], statements=["Statements"], routine=["Routine"], assumes=["LemA"],
+            ))
+            self.assertTrue(receipt["theorem_info"])
+            self.assertEqual(receipt["assumes"], ["LemA"])
+            self.assertEqual(receipt["routine"], ["Routine.Glue"])
+            self.assertIn("add_zero_glue", receipt["used_local_theorems"])
+            self.assertIn("LemA", receipt["used_local_statements"])
+            self.assertGreaterEqual(receipt["reachable_local_defs"], 2)
+            self.assertEqual(receipt["reachable_local_theorems"], len(receipt["used_local_theorems"]))
+            self.assertGreater(receipt["checked_lean_loc"], 0)
+
+            # Non-theorem declarations (def) are rejected by the kernel .thmInfo check.
+            with self.assertRaisesRegex(ValueError, r"must be a Lean theorem \(\.thmInfo\), found def"):
+                audit_lean.audit(SimpleNamespace(
+                    package=root, contract="Contract.lean", expected="ThmB", declaration="not_a_theorem",
+                    target=["Proofs.B"], statements=["Statements"],
+                ))
+
+            # Assumed proposition outside Statements/ (e.g. True) is rejected.
+            with self.assertRaisesRegex(ValueError, r"assumed proposition True is defined in .*not a statement module"):
+                audit_lean.audit(SimpleNamespace(
+                    package=root, contract="Contract.lean", expected="ThmB", declaration="main_assume_true",
+                    target=["Proofs.B"], statements=["Statements"], assumes=["True"],
+                ))
 
 
 if __name__ == "__main__":

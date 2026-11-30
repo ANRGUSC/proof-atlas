@@ -445,3 +445,168 @@ class StatementApproval(unittest.TestCase):
         drifted = self.packet()
         self.assertFalse(drifted["approved"])
         self.assertEqual(drifted["assessment"], "Comparison pending")
+
+    def test_weaker_conclusion_cannot_match_and_surfaces_metadata(self):
+        from review_web import render
+        path = self.root / "audit.json"
+        audit = json.loads(path.read_bytes())
+        audit["axioms"] = ["Classical.choice", "propext", "Quot.sound"]
+        audit["axiom_profile"] = "Standard classical axioms (Classical.choice, Quot.sound, propext)"
+        audit["external_packages"] = [
+            {"name": "mathlib", "rev": "a" * 40, "url": "https://github.com/leanprover-community/mathlib4",
+             "direct": True, "third_party": False},
+            {"name": "riemann-roch", "rev": "b" * 40, "url": "https://github.com/example/riemann-roch",
+             "direct": True, "third_party": True},
+        ]
+        for const in audit["statement"]["constants"]:
+            if const["name"] == "rate":
+                const["noncomputable"] = True
+                const["pp_no_notation"] = "Nat → Nat := fun n => HAdd.hAdd n 1"
+            else:
+                const["noncomputable"] = False
+                const["pp_no_notation"] = "Prop := GT.gt (rate 0) 0"
+        path.write_text(json.dumps(audit), encoding="utf-8")
+
+        # weaker conclusion is rejected when result == "match".
+        weaker_case = dict(case="C2: runtime bound", paper="O(n log n) algorithm", lean="Existence only (noncomputable)",
+                           why="Lean proves existence without runtime complexity.", kind="weaker conclusion")
+        bad_analysis = dict(summary="Omitted algorithmic bound.", scope="Existence only.",
+                            cases=[weaker_case], advice="Keep claim open until runtime bound is proved.",
+                            suggested_feedback="Should the runtime bound remain an open obligation?")
+        with self.assertRaisesRegex(ValueError, "weaker conclusion cannot be recorded as a match"):
+            self.compare("match", analysis=bad_analysis)
+
+        # Accepted with result == "difference"; keeps closed_results at 0 on dashboard.
+        self.compare("difference", analysis=bad_analysis, issue="Runtime bound omitted.",
+                     actor="Proof agent", next="Track runtime bound as an open subproof.")
+        pkt = self.packet()
+        self.assertTrue(pkt["disputed"])
+        self.assertEqual(pkt["noncomputable_constants"], ["rate"])
+        self.assertIn("Standard classical axioms", pkt["axiom_profile"])
+
+        # review-inputs --side lean carries noncomputable, pp_no_notation, external_packages, and axiom_profile.
+        script = Path(__file__).resolve().parents[1] / "scripts/atlas.py"
+        lean_side = json.loads(subprocess.check_output(
+            [sys.executable, str(script), "review-inputs", str(self.root), "t", "--side", "lean"], text=True))
+        self.assertEqual(lean_side["noncomputable_constants"], ["rate"])
+        self.assertIn("Standard classical axioms", lean_side["axiom_profile"])
+        self.assertEqual([p["name"] for p in lean_side["external_packages"] if p["third_party"]], ["riemann-roch"])
+        by_name = {s["name"]: s for s in lean_side["lean"]}
+        self.assertTrue(by_name["rate"]["noncomputable"])
+        self.assertIn("HAdd.hAdd", by_name["rate"]["pp_no_notation"])
+        self.assertIn("GT.gt", by_name["Statement"]["pp_no_notation"])
+
+        # Review HTML and built Explorer payload surface weaker conclusion and Phase 2a metadata.
+        html_page = render(pkt).decode("utf-8")
+        self.assertIn("<small>weaker conclusion</small>", html_page)
+
+        with redirect_stdout(io.StringIO()):
+            atlas.build(self.root)
+        dashboard = (self.root / "dist/progress.html").read_text(encoding="utf-8")
+        self.assertIn("0 of 1 stated results closed", dashboard)
+        self.assertIn("1 difference from the paper", dashboard)
+        explorer = (self.root / "dist/proofs/index.html").read_text(encoding="utf-8")
+        self.assertIn('"noncomputable_constants": ["rate"]', explorer)
+        self.assertIn('"unfolded_signatures":', explorer)
+        self.assertIn("Standard classical axioms", explorer)
+        self.assertIn("riemann-roch", explorer)
+
+    def test_quick_profile_witness_default_and_unattended_confirmation_propagation(self):
+        from review_web import queue, render
+        tex_data = (
+            r"\begin{lemma}\label{lem1}The rate at zero is positive.\end{lemma}" "\n"
+            r"\begin{theorem}\label{thm2}Main bound.\end{theorem}"
+        ).encode()
+        (self.root / "paper.tex").write_bytes(tex_data)
+        self.project["tex"] = [{"path": "paper.tex", "sha256": hashlib.sha256(tex_data).hexdigest()}]
+        self.project["environments"] = ["lemma", "theorem"]
+        self.project["proof_work"] = {"mode": "paper", "profile": "quick"}
+        reader = {
+            "schema_version": 1,
+            "claims": {"lem1": {"reference": "Lemma 1"}, "thm2": {"reference": "Theorem 2"}},
+            "dependencies": [{"claim": "thm2", "prerequisite": "lem1", "reason": "Uses Lemma 1."}],
+        }
+        (self.root / "reader.json").write_text(json.dumps(reader), encoding="utf-8")
+        self.project["reader"] = "reader.json"
+        closed_work = self.project["work"].pop("t")
+        self.project["work"]["lem1"] = dict(closed_work)
+        self.project["work"]["thm2"] = {
+            "status": "drafted", "summary": "Drafted.", "step": "Gate 1.", "next": "Prove.",
+            "updated": "2026-11-26T00:00:00Z",
+        }
+        (self.root / "project.json").write_text(json.dumps(self.project), encoding="utf-8")
+
+        # Quick profile defaults witness_search to skip, while respecting explicit overrides.
+        rw = atlas.review_work(self.root)
+        self.assertEqual(rw["profile"], "quick")
+        self.assertEqual(rw["witness_search"]["lem1"], {"mode": "skip", "action": "skip search"})
+        self.project["work"]["lem1"]["witness_search"] = "pursue"
+        (self.root / "project.json").write_text(json.dumps(self.project), encoding="utf-8")
+        self.assertEqual(atlas.review_work(self.root)["witness_search"]["lem1"]["mode"], "pursue")
+        del self.project["work"]["lem1"]["witness_search"]
+        (self.root / "project.json").write_text(json.dumps(self.project), encoding="utf-8")
+
+        # Invalid profile is rejected.
+        self.project["proof_work"]["profile"] = "invalid"
+        (self.root / "project.json").write_text(json.dumps(self.project), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "proof_work.profile must be thorough or quick"):
+            atlas.review_work(self.root)
+        self.project["proof_work"]["profile"] = "quick"
+        (self.root / "project.json").write_text(json.dumps(self.project), encoding="utf-8")
+
+        # needs_author_confirmation is only valid on chosen reading / added hypothesis / restriction.
+        bindings = review.get_packet(self.root, "lem1")["view"]["bindings"]
+        base_record = dict(
+            bindings=bindings, result="match", paper_reading="Rate is positive.", lean_reading="0 < rate 0.",
+            paper_refs="paper.tex, lem1", lean_refs="Statement",
+            analysis=dict(
+                summary="Chose strict inequality reading.", scope="Zero case.",
+                cases=[dict(case="C1", paper="Positive", lean="0 < rate 0", why="Strict positivity.", kind="agrees",
+                            needs_author_confirmation=True)],
+                advice="Confirm strict vs non-strict reading.",
+            ),
+        )
+        with self.assertRaisesRegex(ValueError, "chosen reading, added hypothesis, or restriction"):
+            review.save_comparison(self.root, "lem1", base_record)
+
+        # Valid quick-mode unattended chosen reading with needs_author_confirmation.
+        base_record["analysis"]["cases"][0]["kind"] = "chosen reading"
+        base_record["needs_author_confirmation"] = True
+        review.save_comparison(self.root, "lem1", base_record)
+
+        rw = atlas.review_work(self.root)
+        self.assertFalse(rw["agent_tasks"])
+        self.assertEqual([q["claim"] for q in rw["author_questions"]], ["lem1"])
+        self.assertIn("author confirmation", rw["author_questions"][0]["issue"].lower())
+
+        with redirect_stdout(io.StringIO()):
+            atlas.build(self.root)
+        dashboard = (self.root / "dist/progress.html").read_text(encoding="utf-8")
+        self.assertIn("Quick triage profile (hands-off)", dashboard)
+        explorer_html = (self.root / "dist/proofs/index.html").read_text(encoding="utf-8")
+        marker = '<script id="atlas-data" type="application/json">'
+        start = explorer_html.index(marker) + len(marker)
+        end = explorer_html.index("</script>", start)
+        payload = json.loads(explorer_html[start:end].replace(r"\u003c", "<"))
+        by_cid = {c["id"]: c for c in payload["claims"]}
+        self.assertTrue(by_cid["lem1"]["verification"].get("needs_author_confirmation"))
+        self.assertEqual([x["id"] for x in by_cid["thm2"]["verification"].get("needs_author_confirmation_via", [])], ["lem1"])
+        ver_md = (self.root / "dist/VERIFICATION.md").read_text(encoding="utf-8")
+        self.assertIn("Needs author confirmation", ver_md)
+        self.assertIn("Lemma 1", ver_md)
+
+        # Approving lem1 clears Needs author confirmation on both lem1 and dependent thm2.
+        pkt = review.get_packet(self.root, "lem1")
+        self.assertTrue(pkt["ready"])
+        review.decide(self.root, "lem1", pkt["token"], "approve", "Author")
+        self.assertFalse(review.get_packet(self.root, "lem1")["needs_author_confirmation"])
+        self.assertFalse(atlas.review_work(self.root)["author_questions"])
+        with redirect_stdout(io.StringIO()):
+            atlas.build(self.root)
+        explorer_after = (self.root / "dist/proofs/index.html").read_text(encoding="utf-8")
+        start = explorer_after.index(marker) + len(marker)
+        end = explorer_after.index("</script>", start)
+        payload_after = json.loads(explorer_after[start:end].replace(r"\u003c", "<"))
+        by_cid_after = {c["id"]: c for c in payload_after["claims"]}
+        self.assertFalse(by_cid_after["lem1"]["verification"].get("needs_author_confirmation"))
+        self.assertFalse(by_cid_after["thm2"]["verification"].get("needs_author_confirmation_via"))
