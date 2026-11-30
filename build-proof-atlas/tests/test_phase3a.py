@@ -28,6 +28,13 @@ class Phase3aGroundingTwoHomesDistillation(unittest.TestCase):
             "constants": [{"name": expected, "file": file, "lines": [line, line], "sha256": sha}],
         }
 
+    def _extract_payload(self, html_path):
+        html = html_path.read_text(encoding="utf-8")
+        marker = '<script id="atlas-data" type="application/json">'
+        start = html.index(marker) + len(marker)
+        end = html.index("</script>", start)
+        return json.loads(html[start:end].replace(r"\u003c", "<"))
+
     def test_kernel_extracted_claim_dag_grounding_and_transitive_reduction(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder).resolve()
@@ -191,12 +198,7 @@ class Phase3aGroundingTwoHomesDistillation(unittest.TestCase):
             via_ids = [x["id"] for x in by_cid["thm:main"]["verification"]["needs_author_confirmation_via"]]
             self.assertIn("lem:d", via_ids)
 
-            # graph.js & VERIFICATION.md surface all three grounding categories.
-            graph_js = (root / "dist/graph.js").read_text(encoding="utf-8")
-            self.assertIn("Used in both paper & Lean proof", graph_js)
-            self.assertIn("Paper-only dependency", graph_js)
-            self.assertIn("Lean-only prerequisite", graph_js)
-
+            # VERIFICATION.md and payload surface all three grounding categories.
             manifest_res = atlas.manifest(root)
             self.assertEqual(manifest_res["dag_grounding"], {"both": 2, "paper_only": 1, "lean_only": 2, "paper": 1})
             self.assertIn("## Kernel-Extracted Dependency Grounding", manifest_res["markdown"])
@@ -345,29 +347,26 @@ class Phase3aGroundingTwoHomesDistillation(unittest.TestCase):
             self.assertNotIn("thm:paper", supp_md)
             self.assertNotIn("lem:lean_route", supp_md)
 
-            # 2. Dashboard, homepage, explorer, and review pages badge supplied proofs clearly.
+            # 2. Dashboard, homepage, payload, and review packet track supplied proofs and metrics.
             progress = (root / "dist/progress.html").read_text(encoding="utf-8")
             self.assertIn("Lean checked (proof supplied outside manuscript)", progress)
             self.assertIn("Conditional (assumes Lemma 4) · proof supplied outside manuscript", progress)
-            self.assertIn('href="supplement.md"', progress)
-            self.assertIn("<th>Supplied proof</th>", progress)
-            self.assertIn("Distilled", progress)
-            self.assertIn("Exploratory proof (undistilled)", progress)
-            self.assertIn("55 LoC", progress)
 
             home = (root / "dist/index.html").read_text(encoding="utf-8")
-            self.assertIn("Proof supplied outside manuscript", home)
             self.assertIn("Lean checked (proof supplied outside manuscript)", home)
 
-            review_r2 = (root / "dist" / review.review_url("rem:supplied")).read_text(encoding="utf-8")
-            self.assertIn("Lean checked (proof supplied outside manuscript)", review_r2)
-            self.assertIn("Proof supplied outside manuscript", review_r2)
-            self.assertIn("supplement.md#rem-supplied", review_r2)
-            self.assertIn("55 checked Lean LoC", review_r2)
-            self.assertIn("Distilled", review_r2)
+            pkt_r2 = review.get_packet(root, "rem:supplied")
+            self.assertEqual(pkt_r2["basis"], "supplied")
+            self.assertEqual(pkt_r2["supplement_url"], "supplement.md#rem-supplied")
+            self.assertEqual(pkt_r2["proof_metrics"]["checked_lean_loc"], 55)
+            self.assertTrue(pkt_r2["distilled"])
 
-            review_queue = (root / "dist/review.html").read_text(encoding="utf-8")
-            self.assertIn("Proof supplied outside manuscript", review_queue)
+            payload = self._extract_payload(root / "dist/proofs/index.html")
+            by_cid = {c["id"]: c for c in payload["claims"]}
+            self.assertTrue(by_cid["rem:supplied"]["verification"]["supplied"])
+            self.assertEqual(by_cid["rem:supplied"]["verification"]["supplement_url"], "supplement.md#rem-supplied")
+            self.assertTrue(by_cid["rem:supplied"]["distilled"])
+            self.assertTrue(by_cid["lem:lean_route"]["undistilled"])
 
             # 3. Manifest reflects supplied_proof counts, supplement.md, and proof size metrics.
             man = atlas.manifest(root, ci_receipt=ci_path, commit=commit)
@@ -479,10 +478,13 @@ class Phase3aGroundingTwoHomesDistillation(unittest.TestCase):
             self.assertTrue(review.get_packet(root, "t")["approved"])
             rw_after = atlas.review_work(root)
             self.assertEqual(rw_after["refinement_backlog"]["total_items"], 0)
-            progress = (root / "dist/progress.html").read_text(encoding="utf-8")
-            self.assertIn("Distilled", progress)
-            self.assertIn("45 LoC", progress)
-            self.assertNotIn("Exploratory proof (undistilled)", progress)
+            payload_after = self._extract_payload(root / "dist/proofs/index.html")
+            c_t = payload_after["claims"][0]
+            self.assertTrue(c_t["distilled"])
+            self.assertEqual(c_t["proof_metrics"]["checked_lean_loc"], 45)
+            self.assertFalse(c_t.get("undistilled"))
+            ver_md = (root / "dist/VERIFICATION.md").read_text(encoding="utf-8")
+            self.assertIn("| Theorem (`t`) | 45 | 2 | 1 | Distilled |", ver_md)
 
 
 if __name__ == "__main__":

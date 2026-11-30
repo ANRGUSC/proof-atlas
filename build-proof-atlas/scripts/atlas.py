@@ -1256,123 +1256,6 @@ def build_refinement_backlog(project, records):
     )
 
 
-def render_summary_table(summary, *, compact=False):
-    """Render the headline vs. supporting vs. conjectures multi-resolution table."""
-    show_supplied = any(b["supplied_proof"] for b in summary.values())
-    show_closed_diff = any(b["closed_with_difference"] for b in summary.values())
-
-    def row(label, b, extra_cls=""):
-        cls = f' class="{extra_cls}"' if extra_cls else ""
-        closed_diff_td = f"<td>{b['closed_with_difference']}</td>" if show_closed_diff else ""
-        supplied_td = f"<td>{b['supplied_proof']}</td>" if show_supplied else ""
-        return (
-            f"<tr{cls}><th scope=\"row\">{esc(label)}</th>"
-            f"<td>{b['total']}</td>"
-            f"<td>{b['unconditionally_closed']}</td>"
-            f"{closed_diff_td}"
-            f"{supplied_td}"
-            f"<td>{b['conditional']}</td>"
-            f"<td>{b['subproofs_checked']}</td>"
-            f"<td>{b['open']}</td>"
-            f"<td>{b['with_witness']}/{b['total']}</td>"
-            f"<td>{b['needs_confirmation']}</td>"
-            f"<td>{b['machine_verified']}/{b['total']}</td>"
-            f"<td>{b['author_reviewed']}/{b['total']}</td></tr>"
-        )
-
-    rows = [
-        row("Headline results", summary["headline"]),
-        row("Supporting results", summary["supporting"]),
-        row("All stated results", summary["all_results"], "summary-total"),
-    ]
-    if summary["conjectures"]["total"]:
-        rows.append(row("Conjectures (separate)", summary["conjectures"], "summary-conjecture"))
-    caption = ("Verification breakdown by claim tier" if not compact
-               else "Headline vs. supporting verification summary")
-    closed_diff_th = "<th>Closed (with difference)</th>" if show_closed_diff else ""
-    supplied_th = "<th>Supplied proof</th>" if show_supplied else ""
-    return (
-        '<div class="summary-table">'
-        f'<table><caption>{esc(caption)}</caption>'
-        '<thead><tr><th>Category</th><th>Total</th><th>Unconditionally closed</th>'
-        f'{closed_diff_th}{supplied_th}<th>Conditional</th><th>Subproofs checked</th><th>Open</th>'
-        '<th>Witness</th><th>Needs confirmation</th><th>CI verified</th><th>Author reviewed</th></tr></thead>'
-        '<tbody>' + "".join(rows) + '</tbody></table></div>'
-    )
-
-
-def render_backlog_section(backlog):
-    """Render the prioritized Open Shortcomings & Refinement Backlog for progress.html."""
-    if not backlog["total_items"]:
-        return ""
-    intro = (
-        "This atlas currently uses the <strong>quick</strong> triage profile; every deferred check is itemized below "
-        "and can be refined iteratively without redoing <code>Statements/</code>."
-        if backlog["profile"] == "quick" else
-        "Open shortcomings and deferred refinement obligations are ordered by priority below."
-    )
-    blocks = []
-    for group in backlog["priorities"]:
-        if not group["items"]:
-            continue
-        items_html = []
-        for item in group["items"]:
-            cid = item["claim"]
-            url = claim_url(cid)
-            rurl = reviews.review_url(cid)
-            head = f'<a href="{url}?view=lean"><strong>{esc(item["reference"])}</strong></a> (<a href="{rurl}">Review</a>)'
-            details = []
-            if group["key"] == "needs_author_confirmation":
-                if item["cases"]:
-                    details.append("; ".join(f'{c["kind"]}: {c["case"]}' for c in item["cases"]))
-                if item["dependents"]:
-                    details.append("affects dependents: " + ", ".join(d["reference"] for d in item["dependents"]))
-            elif group["key"] == "conditional_claims":
-                deps = ", ".join(a["reference"] for a in item["assumes"])
-                details.append(f"assumes unproved prerequisite(s): {deps}")
-            elif group["key"] == "weaker_or_noncomputable":
-                if item["weaker_conclusions"]:
-                    details.append("weaker conclusion: " + "; ".join(w["case"] for w in item["weaker_conclusions"]))
-                if item.get("open_discrepancy"):
-                    details.append("open discrepancy: " + item["open_discrepancy"])
-                if item["noncomputable_constants"]:
-                    details.append("noncomputable: " + ", ".join(item["noncomputable_constants"]))
-                if item["open_subproofs"]:
-                    details.append("open subproofs: " + ", ".join(item["open_subproofs"]))
-            elif group["key"] == "witnesses_and_defaults":
-                if item["missing_witness"]:
-                    plan = item["witness_plan"] or {}
-                    extra = f' ({plan.get("mode", "available")}: {plan.get("action", "")})' if plan else ""
-                    if plan.get("missing_result"):
-                        extra += f' — needs: {plan["missing_result"]}'
-                    details.append(NO_EXAMPLE + extra)
-                if item["unresolved_defaults"]:
-                    flags = ", ".join(f'{d["construct"]} in {d["constant"]} [{d["status"]}]' for d in item["unresolved_defaults"])
-                    details.append(f'unresolved default-value flag(s) ({len(item["unresolved_defaults"])}): {flags}')
-            elif group["key"] == "bridging_and_distillation":
-                if item["deferred_bridging_lemmas"]:
-                    details.append("deferred bridging lemma(s): " + "; ".join(item["deferred_bridging_lemmas"]))
-                if item["undistilled"]:
-                    details.append("Exploratory proof (undistilled)")
-            detail_text = " · ".join(details)
-            items_html.append(
-                f'<li>{head}' + (f' — {esc(detail_text)}' if detail_text else '')
-                + f'<br><span class="backlog-action">{esc(item["action"])}</span></li>'
-            )
-        blocks.append(
-            f'<div class="backlog-group" data-priority="{group["priority"]}">'
-            f'<h3>P{group["priority"]} · {esc(group["title"])} ({len(group["items"])})</h3>'
-            f'<ul>{"".join(items_html)}</ul></div>'
-        )
-    return (
-        '<section id="refinement-backlog" class="shortcoming-banner">'
-        f'<h2>Open Shortcomings &amp; Refinement Backlog ({backlog["total_items"]})</h2>'
-        f'<p>{intro}</p>'
-        + "".join(blocks)
-        + '</section>'
-    )
-
-
 def _collect_claim_states(root, project, claims, *, ci=None):
     """Collect read-only claim states, resolutions, and propagated confirmations."""
     by_id = {c["id"]: c for c in claims}
@@ -3732,27 +3615,8 @@ def build(root, *, ci_receipt=None, commit=None, artifact_id=None):
         url = "proofs/index.html#/claim/" + quote(cid, safe="")
         target = ' <strong class="proof-target">Current proof target</strong>' if cid == p.get("focus") else ''
         badge = f' · <a href="{url}?view=lean">{esc(label)}</a>'
-        if rec["basis"] == "supplied" and rec["supplement_url"]:
-            badge += f' · <a href="{esc(rec["supplement_url"])}">Supplied proof</a>'
-        if verification.get("step_verified") and verification.get("step_badge"):
-            badge += f' · <a class="verified-badge" href="{url}?view=lamport">&#10003; {esc(verification["step_badge"])}</a>'
-            if verification.get("supplied_step_count") and rec["supplement_url"] and rec["basis"] != "supplied":
-                badge += f' · <a href="{esc(rec["supplement_url"])}">Supplied steps</a>'
-        if (checked or is_conditional) and not entry.get("hypotheses"):
+        if checked and not entry.get("hypotheses"):
             badge += f' · {NO_EXAMPLE}'
-        if rec["unresolved_defaults"]:
-            badge += f' · <a href="{reviews.review_url(cid)}">Unresolved default-value flag ({len(rec["unresolved_defaults"])})</a>'
-        if rec["undistilled"]:
-            badge += ' · Exploratory proof (undistilled)'
-        elif rec["distilled"] is True and (checked or is_conditional):
-            badge += ' · Distilled'
-        if rec["proof_metrics"] and "checked_lean_loc" in rec["proof_metrics"]:
-            badge += f' · {rec["proof_metrics"]["checked_lean_loc"]} LoC'
-        if rd.get("needs_author_confirmation"):
-            badge += f' · <a href="{reviews.review_url(cid)}"><strong>Needs author confirmation</strong></a>'
-        elif via_items:
-            via_refs = ", ".join(item["reference"] for item in via_items)
-            badge += f' · <a href="{reviews.review_url(cid)}"><strong>Needs author confirmation</strong> (depends on {esc(via_refs)})</a>'
         badge += f' · <a href="{reviews.review_url(cid)}">Review this claim</a>'
         if rd["disputed"]:
             badge += f' · {esc(rd["issue"])} · {esc(rd["actor"])}: {esc(rd["next"])}'
@@ -3769,15 +3633,13 @@ def build(root, *, ci_receipt=None, commit=None, artifact_id=None):
             badge += f' · <a href="{reviews.review_url(cid)}#author-scope">Author’s scope note</a>'
         if "evidence" in verification:
             badge += f' <a class="verified-badge" href="{esc(verification["url"])}">&#10003; {esc(verification["remote"])}</a>'
-            if verification.get("paranoid") and verification.get("kernels_checked"):
-                badge += f' · Kernels: {esc(", ".join(verification["kernels_checked"]))}'
             badge += f' · <a href="{esc(verification["evidence"])}">Verification record</a>'
             if "artifact" in verification:
                 badge += (f' · <a href="{esc(verification["artifact"])}" data-artifact-record="{esc(verification["evidence"])}">'
                           'GitHub artifact (sign-in required)</a>')
         elif "remote" in verification:
             badge += f' · <a href="{esc(verification["url"])}">{esc(verification["remote"])}</a>'
-        rows.append(f'<li data-claim="{esc(cid)}" data-tier="{esc(rec["tier"])}" data-resolution="{esc(rec["resolution"])}"><a href="{url}">{esc(entry["reference"])} · {esc(c["title"])}</a> · {esc(entry["status"])}{badge}{target}<span class="claim-activity"></span></li>')
+        rows.append(f'<li data-claim="{esc(cid)}"><a href="{url}">{esc(entry["reference"])} · {esc(c["title"])}</a> · {esc(entry["status"])}{badge}{target}<span class="claim-activity"></span></li>')
     if ci:
         (output / "logs").mkdir(exist_ok=True)
         atomic(output / "logs/lean-verification.json", Path(ci_receipt).read_bytes())
@@ -3809,8 +3671,7 @@ def build(root, *, ci_receipt=None, commit=None, artifact_id=None):
     results = [e for e in entries if e["kind"] != "conjecture"]
     machine = sum("evidence" in e["verification"] for e in results)
     reviewed = sum(bool(e["verification"].get("approved")) for e in results)
-    cond_part = f" · {conditional_results} conditional" if conditional_results else ""
-    pending = f"{cond_part} · {machine}/{total_results} machine verified · {reviewed}/{total_results} author reviewed"
+    pending = f" · {machine}/{total_results} machine verified · {reviewed}/{total_results} author reviewed"
     atomic(output/"review.html",review_web.queue(review_entries))
     atomic(output/"edits.html",manuscript_edits.render(root))
     shutil.copyfile(assets/"review.css",output/"review.css")
@@ -3821,19 +3682,7 @@ def build(root, *, ci_receipt=None, commit=None, artifact_id=None):
         content = esc(paragraph.lstrip("# ").strip())
         sections.append(f"<{tag}>" + re.sub(r"`([^`]+)`", r"<code>\1</code>", content) + f"</{tag}>")
     atomic(output/"guide.html", review_web.document("How to use this atlas","".join(sections),"./"))
-    summary_html = render_summary_table(summary)
-    backlog_html = render_backlog_section(backlog)
-    supp_link = ' · <a href="supplement.md">Supplied proofs supplement</a>' if supplement_md is not None else ""
-    dashboard = (
-        heading
-        + f'<section id="claim-inventory" data-feed="{esc(feed)}"><h2>Claim inventory</h2>'
-        + f'<p><strong>Authorized proof work</strong><br>{esc(scope)}</p>'
-        + f'<p><a href="guide.html">How to use this atlas</a> · <a href="review.html">Review queue</a> · <a href="VERIFICATION.md">Verification manifest</a>{supp_link}</p>'
-        + f'<p>{closed_results} of {total_results} stated results closed{pending}</p>'
-        + summary_html
-        + backlog_html
-        + '<ol>' + "".join(rows) + '</ol></section>' + active
-    )
+    dashboard = heading + f'<section id="claim-inventory" data-feed="{esc(feed)}"><h2>Claim inventory</h2><p><strong>Authorized proof work</strong><br>{esc(scope)}</p><p><a href="guide.html">How to use this atlas</a> · <a href="review.html">Review queue</a></p><p>{closed_results} of {total_results} stated results closed{pending}</p><ol>' + "".join(rows) + '</ol></section>' + active
     payload = dict(title=p["title"], focus=focus, claims=entries, dependencies=grounded_edges,
                    dag_grounding=dag_grounding,
                    macros=materials.get("macros", {}), summary=summary, backlog=backlog,
@@ -3849,27 +3698,13 @@ def build(root, *, ci_receipt=None, commit=None, artifact_id=None):
         v = entry["verification"]
         mark = (f'<a class="verified-badge" href="{esc(v["url"])}">✓ {esc(v["remote"])}</a>'
                 if v.get("evidence") else f'<a class="status" href="{link}?view=lean">{esc(v["label"])}</a>')
-        extras = []
-        if v.get("evidence") and v.get("supplied"):
-            extras.append(f'<a class="status" href="{esc(v.get("supplement_url", "supplement.md"))}">Proof supplied outside manuscript</a>')
-        if v.get("step_verified") and v.get("step_badge"):
-            extras.append(f'<a class="verified-badge" href="{link}?view=lamport">✓ {esc(v["step_badge"])}</a>')
-        if v.get("needs_author_confirmation"):
-            extras.append(f'<a class="status" href="{esc(v["review_url"])}">Needs author confirmation</a>')
-        elif v.get("needs_author_confirmation_via"):
-            extras.append(f'<a class="status" href="{esc(v["review_url"])}">Needs author confirmation</a>')
         if "approval" in v:
-            extras.append(f'<a class="status approval approved" href="{esc(v["review_url"])}">{esc(v["approval"])}</a>')
-        if extras:
-            mark = f'<span class="marks">{mark}{"".join(extras)}</span>'
-        tier_label = "Headline" if entry["tier"] == "headline" else ("Conjecture" if entry["tier"] == "conjecture" else "Supporting")
-        contents.append(f'<li data-tier="{esc(entry["tier"])}" data-resolution="{esc(entry["resolution"])}"><a class="toc-claim" href="{link}"><small>{esc(entry["reference"])} · {tier_label}</small>'
+            mark = f'<span class="marks">{mark}<a class="status approval approved" href="{esc(v["review_url"])}">{esc(v["approval"])}</a></span>'
+        contents.append(f'<li><a class="toc-claim" href="{link}"><small>{esc(entry["reference"])}</small>'
                         f'<strong>{esc(entry["title"])}</strong></a>{mark}</li>')
     explorer = (template.replace("__MAST__", mast).replace("__TITLE__", esc(p["title"]))
                 .replace("__SHORT_TITLE__", esc(short_title)).replace("__BYLINE__", byline)
-                .replace("__FEATURE__", feature)
-                .replace("__SUMMARY__", render_summary_table(summary, compact=True))
-                .replace("__COUNT__", str(len(entries)))
+                .replace("__FEATURE__", feature).replace("__COUNT__", str(len(entries)))
                 .replace("__CONTENTS__", "".join(contents)))
     digest = hashlib.sha256((packed + dashboard + explorer).encode())
     for name in ("explorer.js", "explorer.css", "graph.js", "graph.css", "style.css", "live.js", "activity.js", "artifact.js"):

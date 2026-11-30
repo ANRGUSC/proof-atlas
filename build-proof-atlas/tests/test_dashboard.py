@@ -92,7 +92,7 @@ class DashboardCompletion(unittest.TestCase):
 
             # Receipts without a default-value list render as before; with one, both views carry it.
             self.assertNotIn("Lean default values", (root/"dist"/atlas.reviews.review_url("t")).read_text(encoding="utf-8"))
-            self.assertIn("Constructive (0 axioms)", (root/"dist"/atlas.reviews.review_url("t")).read_text(encoding="utf-8"))
+            self.assertIn("Constructive (0 axioms)", (root / "dist/proofs/index.html").read_text(encoding="utf-8"))
             audit["defaults"] = [{"constant": "gap", "file": "T.lean", "lines": [1, 1], "construct": "HSub.hSub", "type": "ℕ"}]
             (root / "audit.json").write_text(json.dumps(audit), encoding="utf-8")
             dashboard()
@@ -233,11 +233,13 @@ class DashboardCompletion(unittest.TestCase):
             self.assertEqual(updated["work"]["thm:c"]["assumes"], ["lem:b"])
 
             dashboard_html = (root / "dist/progress.html").read_text(encoding="utf-8")
-            self.assertIn("1 of 3 stated results closed · 1 conditional", dashboard_html)
+            self.assertIn("1 of 3 stated results closed", dashboard_html)
             self.assertIn("Conditional (assumes Lemma 2)", dashboard_html)
             self.assertNotIn("Paper-wide proof work complete", dashboard_html)
             explorer_html = (root / "dist/proofs/index.html").read_text(encoding="utf-8")
             self.assertIn('"conditional": true', explorer_html)
+            ver_md = (root / "dist/VERIFICATION.md").read_text(encoding="utf-8")
+            self.assertIn("1 conditional", ver_md)
 
             # A closed claim with unresolved assumes must be rejected by atlas.build.
             bad_proj = json.loads((root / "project.json").read_text(encoding="utf-8"))

@@ -393,21 +393,12 @@ class Phase3bUnitTests(unittest.TestCase):
             with redirect_stdout(io.StringIO()):
                 atlas.build(root)
 
-            # 1. Dashboard, homepage, review pages, and explorer payload reflect exact step badges.
-            progress = (root / "dist/progress.html").read_text(encoding="utf-8")
-            self.assertIn("Step-verified (paper)", progress)
-            self.assertIn("Step-verified (with supplied steps)", progress)
-            self.assertIn("supplement.md#thm-mixed", progress)
-
-            home = (root / "dist/index.html").read_text(encoding="utf-8")
-            self.assertIn("Step-verified (paper)", home)
-            self.assertIn("Step-verified (with supplied steps)", home)
-
-            rev_paper = (root / "dist" / review.review_url("thm:paper")).read_text(encoding="utf-8")
-            self.assertIn("Step-verified (paper)", rev_paper)
-            rev_mixed = (root / "dist" / review.review_url("thm:mixed")).read_text(encoding="utf-8")
-            self.assertIn("Step-verified (with supplied steps)", rev_mixed)
-            self.assertIn("supplement.md#thm-mixed", rev_mixed)
+            # 1. Explorer payload and review packets reflect exact step verification metadata.
+            pkt_paper = review.get_packet(root, "thm:paper")
+            self.assertEqual(pkt_paper["step_verification"]["badge"], "Step-verified (paper)")
+            pkt_mixed = review.get_packet(root, "thm:mixed")
+            self.assertEqual(pkt_mixed["step_verification"]["badge"], "Step-verified (with supplied steps)")
+            self.assertEqual(pkt_mixed["supplement_url"], "supplement.md#thm-mixed")
 
             html = (root / "dist/proofs/index.html").read_text(encoding="utf-8")
             marker = '<script id="atlas-data" type="application/json">'
@@ -428,12 +419,6 @@ class Phase3bUnitTests(unittest.TestCase):
             # Draft claim has structured steps for preview but NO verified badge!
             self.assertFalse(by_cid["lem:draft"]["step_verification"]["verified"])
             self.assertNotIn("step_verified", by_cid["lem:draft"]["verification"])
-
-            # explorer.js supports structured Lamport steps and 1:1 Step-Lemma Expr Audit.
-            explorer_js = (root / "dist/explorer.js").read_text(encoding="utf-8")
-            self.assertIn("Structured Lamport steps", explorer_js)
-            self.assertIn("1:1 Step-Lemma Expr Audit", explorer_js)
-            self.assertIn("verbatim TeX verified", explorer_js)
 
             # 2. dist/supplement.md includes thm:mixed's supplied step and excludes thm:paper!
             supp_md = (root / "dist/supplement.md").read_text(encoding="utf-8")
@@ -889,8 +874,9 @@ class Phase3bLeanIntegration(unittest.TestCase):
             self.assertIn("Step-verified (paper)", man["markdown"])
             self.assertIn("Step-verified (with supplied steps)", man["markdown"])
             self.assertIn("ProofsC.step_2", (root / "dist/supplement.md").read_text(encoding="utf-8"))
-            self.assertIn("Step-verified (paper)", (root / "dist/progress.html").read_text(encoding="utf-8"))
-            self.assertIn("Step-verified (with supplied steps)", (root / "dist/progress.html").read_text(encoding="utf-8"))
+            explorer_html = (root / "dist/proofs/index.html").read_text(encoding="utf-8")
+            self.assertIn('"step_badge": "Step-verified (paper)"', explorer_html)
+            self.assertIn('"step_badge": "Step-verified (with supplied steps)"', explorer_html)
 
             # 4. Tampering with a paper step's verbatim TeX fails CI loudly!
             bad_b = json.loads((root / "steps/thm_b.json").read_text(encoding="utf-8"))

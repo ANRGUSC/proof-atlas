@@ -454,33 +454,23 @@ class Phase4ManifestAndBacklog(unittest.TestCase):
             self.assertTrue(p5_by_claim["rem:promoted"]["undistilled"])
             self.assertNotIn("thm:main", p5_by_claim)
 
-            # Verify progress.html and explorer home/reader HTML
-            progress_html = (root / "dist/progress.html").read_text(encoding="utf-8")
-            self.assertIn("Headline results", progress_html)
-            self.assertIn("Supporting results", progress_html)
-            self.assertIn("Conjectures (separate)", progress_html)
-            self.assertIn("Open Shortcomings &amp; Refinement Backlog", progress_html)
-            self.assertIn("P1 · Needs author confirmation", progress_html)
-            self.assertIn("P2 · Conditional claims waiting on unproved prerequisites", progress_html)
-            self.assertIn("P3 · Open weaker-conclusion and noncomputable obligations", progress_html)
-            self.assertIn("P4 · Missing hypothesis witnesses and unresolved default-value flags", progress_html)
-            self.assertIn("P5 · Deferred Mathlib bridging lemmas and undistilled proofs", progress_html)
-            self.assertIn("Unresolved default-value flag (1)", progress_html)
-            self.assertIn("Exploratory proof (undistilled)", progress_html)
-            self.assertIn('href="VERIFICATION.md"', progress_html)
-            # Strict priority ordering in rendered HTML
-            self.assertLess(progress_html.index('data-priority="1"'), progress_html.index('data-priority="2"'))
-            self.assertLess(progress_html.index('data-priority="2"'), progress_html.index('data-priority="3"'))
-            self.assertLess(progress_html.index('data-priority="3"'), progress_html.index('data-priority="4"'))
-            self.assertLess(progress_html.index('data-priority="4"'), progress_html.index('data-priority="5"'))
-
-            home_html = (root / "dist/index.html").read_text(encoding="utf-8")
-            self.assertIn("Headline vs. supporting verification summary", home_html)
-            self.assertIn('data-tier="headline"', home_html)
-            self.assertIn('data-tier="supporting"', home_html)
-            self.assertIn('data-tier="conjecture"', home_html)
-            self.assertIn("Remark 5 · Headline", home_html)
-            self.assertIn("Proposition 6 · Supporting", home_html)
+            # Verify built payload & VERIFICATION.md carry tier/summary/backlog data
+            explorer_html = (root / "dist/proofs/index.html").read_text(encoding="utf-8")
+            marker = '<script id="atlas-data" type="application/json">'
+            start = explorer_html.index(marker) + len(marker)
+            end = explorer_html.index("</script>", start)
+            payload = json.loads(explorer_html[start:end].replace(r"\u003c", "<"))
+            by_cid = {c["id"]: c for c in payload["claims"]}
+            self.assertEqual(by_cid["rem:promoted"]["tier"], "headline")
+            self.assertEqual(by_cid["prop:demoted"]["tier"], "supporting")
+            self.assertEqual(by_cid["conj:open"]["tier"], "conjecture")
+            self.assertEqual([g["priority"] for g in payload["backlog"]["priorities"]], [1, 2, 3, 4, 5])
+            ver_md = (root / "dist/VERIFICATION.md").read_text(encoding="utf-8")
+            self.assertIn("Headline results", ver_md)
+            self.assertIn("Supporting results", ver_md)
+            self.assertIn("Conjectures (tracked separately)", ver_md)
+            self.assertIn("### P1: Needs author confirmation", ver_md)
+            self.assertIn("### P5: Deferred Mathlib bridging lemmas and undistilled proofs", ver_md)
 
             # Invalid non-bool headline is rejected cleanly
             bad_reader = json.loads((root / "reader.json").read_text(encoding="utf-8"))

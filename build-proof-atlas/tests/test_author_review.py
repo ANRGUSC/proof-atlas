@@ -496,16 +496,9 @@ class StatementApproval(unittest.TestCase):
         self.assertIn("HAdd.hAdd", by_name["rate"]["pp_no_notation"])
         self.assertIn("GT.gt", by_name["Statement"]["pp_no_notation"])
 
-        # Review HTML and built Explorer payload surface all Phase 2a metadata and weaker conclusion.
+        # Review HTML and built Explorer payload surface weaker conclusion and Phase 2a metadata.
         html_page = render(pkt).decode("utf-8")
         self.assertIn("<small>weaker conclusion</small>", html_page)
-        self.assertIn("Noncomputable definitions in statement:", html_page)
-        self.assertIn("Third-party external dependencies", html_page)
-        self.assertIn("riemann-roch", html_page)
-        self.assertNotIn("mathlib4", html_page)
-        self.assertIn("Notation-free Lean signature (pp.notation false)", html_page)
-        self.assertIn("HAdd.hAdd", html_page)
-        self.assertIn("Standard classical axioms", html_page)
 
         with redirect_stdout(io.StringIO()):
             atlas.build(self.root)
@@ -515,6 +508,7 @@ class StatementApproval(unittest.TestCase):
         explorer = (self.root / "dist/proofs/index.html").read_text(encoding="utf-8")
         self.assertIn('"noncomputable_constants": ["rate"]', explorer)
         self.assertIn('"unfolded_signatures":', explorer)
+        self.assertIn("Standard classical axioms", explorer)
         self.assertIn("riemann-roch", explorer)
 
     def test_quick_profile_witness_default_and_unattended_confirmation_propagation(self):
@@ -589,16 +583,17 @@ class StatementApproval(unittest.TestCase):
             atlas.build(self.root)
         dashboard = (self.root / "dist/progress.html").read_text(encoding="utf-8")
         self.assertIn("Quick triage profile (hands-off)", dashboard)
-        self.assertIn("Needs author confirmation", dashboard)
-        self.assertIn("depends on Lemma 1", dashboard)
-        lem1_review = (self.root / "dist" / review.review_url("lem1")).read_text(encoding="utf-8")
-        thm2_review = (self.root / "dist" / review.review_url("thm2")).read_text(encoding="utf-8")
-        self.assertIn("Needs author confirmation", lem1_review)
-        self.assertIn("needs author confirmation", lem1_review)
-        self.assertIn("Needs author confirmation (upstream dependency)", thm2_review)
-        self.assertIn("Lemma 1", thm2_review)
-        review_queue = (self.root / "dist/review.html").read_text(encoding="utf-8")
-        self.assertIn("Needs author confirmation (depends on Lemma 1)", review_queue)
+        explorer_html = (self.root / "dist/proofs/index.html").read_text(encoding="utf-8")
+        marker = '<script id="atlas-data" type="application/json">'
+        start = explorer_html.index(marker) + len(marker)
+        end = explorer_html.index("</script>", start)
+        payload = json.loads(explorer_html[start:end].replace(r"\u003c", "<"))
+        by_cid = {c["id"]: c for c in payload["claims"]}
+        self.assertTrue(by_cid["lem1"]["verification"].get("needs_author_confirmation"))
+        self.assertEqual([x["id"] for x in by_cid["thm2"]["verification"].get("needs_author_confirmation_via", [])], ["lem1"])
+        ver_md = (self.root / "dist/VERIFICATION.md").read_text(encoding="utf-8")
+        self.assertIn("Needs author confirmation", ver_md)
+        self.assertIn("Lemma 1", ver_md)
 
         # Approving lem1 clears Needs author confirmation on both lem1 and dependent thm2.
         pkt = review.get_packet(self.root, "lem1")
@@ -608,5 +603,10 @@ class StatementApproval(unittest.TestCase):
         self.assertFalse(atlas.review_work(self.root)["author_questions"])
         with redirect_stdout(io.StringIO()):
             atlas.build(self.root)
-        dashboard_after = (self.root / "dist/progress.html").read_text(encoding="utf-8")
-        self.assertNotIn("Needs author confirmation", dashboard_after)
+        explorer_after = (self.root / "dist/proofs/index.html").read_text(encoding="utf-8")
+        start = explorer_after.index(marker) + len(marker)
+        end = explorer_after.index("</script>", start)
+        payload_after = json.loads(explorer_after[start:end].replace(r"\u003c", "<"))
+        by_cid_after = {c["id"]: c for c in payload_after["claims"]}
+        self.assertFalse(by_cid_after["lem1"]["verification"].get("needs_author_confirmation"))
+        self.assertFalse(by_cid_after["thm2"]["verification"].get("needs_author_confirmation_via"))

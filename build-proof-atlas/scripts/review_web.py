@@ -61,8 +61,7 @@ def render(data,secret=None,notice=""):
         if not analysis:
             return ""
         rows = "".join(
-            "<tr><th scope=\"row\">"+esc(row["case"])+"<br><small>"+esc(row.get("kind","not classified"))
-            + (" · needs author confirmation" if row.get("needs_author_confirmation") else "")+"</small></th>"+
+            "<tr><th scope=\"row\">"+esc(row["case"])+"<br><small>"+esc(row.get("kind","not classified"))+"</small></th>"+
             "".join("<td>"+esc(row[k])+"</td>" for k in ("paper","lean","why"))+"</tr>"
             for row in analysis["cases"])
         parts = ['<section class="analysis"><h2>How the statements compare</h2>', para(analysis["summary"]),
@@ -78,108 +77,17 @@ def render(data,secret=None,notice=""):
             parts.append('</aside>')
         return "".join(parts)+'</section>'
     def sources(items):
-        rendered = []
-        for s in items:
-            nc = " · noncomputable" if s.get("noncomputable") else ""
-            unfolded = (
-                '<details><summary>Notation-free Lean signature (pp.notation false)</summary>'
-                f'<pre>{esc(s["pp_no_notation"])}</pre></details>'
-                if s.get("pp_no_notation") else ""
-            )
-            rendered.append(
-                f'<details><summary>{esc(s["name"])} · {esc(s["file"])} L{s["lines"][0]}{nc}</summary>'
-                f'<pre>{esc(s["text"])}</pre>{unfolded}</details>'
-            )
-        return "".join(rendered)
-    def metadata_panel():
-        from atlas import BASIS_LABELS
-        parts = []
-        if data.get("axiom_profile"):
-            parts.append(f'<p><strong>Axiom profile:</strong> {esc(data["axiom_profile"])}</p>')
-        if data.get("basis"):
-            b = data["basis"]
-            label = BASIS_LABELS.get(b, b)
-            extra = (f' · <a href="../{esc(data["supplement_url"])}">Read supplied proof in supplement.md</a>'
-                     if b == "supplied" and data.get("supplement_url") else "")
-            parts.append(f'<p><strong>Proof basis:</strong> {esc(label)} (<code>{esc(b)}</code>){extra}</p>')
-        sv = data.get("step_verification")
-        if sv and sv.get("verified") and sv.get("badge"):
-            supp_extra = (
-                f' · <a href="../{esc(data["supplement_url"])}">Read supplied steps in supplement.md</a>'
-                if sv.get("supplied_steps") and data.get("supplement_url") else ""
-            )
-            parts.append(
-                f'<p><strong>Step verification:</strong> {esc(sv["badge"])} '
-                f'({sv["paper_steps"]} verbatim paper / {sv["supplied_steps"]} supplied){supp_extra}</p>'
-            )
-        metrics = data.get("proof_metrics")
-        if metrics:
-            bits = []
-            if "checked_lean_loc" in metrics:
-                bits.append(f'{metrics["checked_lean_loc"]} checked Lean LoC')
-            if "reachable_local_defs" in metrics:
-                bits.append(f'{metrics["reachable_local_defs"]} reachable local defs')
-            if "reachable_local_theorems" in metrics:
-                bits.append(f'{metrics["reachable_local_theorems"]} reachable local theorems')
-            if data.get("distilled") is True:
-                bits.append("Distilled")
-            elif data.get("undistilled"):
-                bits.append("Exploratory proof (undistilled)")
-            if bits:
-                parts.append(f'<p><strong>Proof size:</strong> {esc(" · ".join(bits))}</p>')
-        if data.get("noncomputable_constants"):
-            names = ", ".join(f'<code>{esc(n)}</code>' for n in data["noncomputable_constants"])
-            parts.append(
-                f'<p><strong>Noncomputable definitions in statement:</strong> {names}. '
-                'If the paper claims an explicit construction, algorithm, or runtime bound, verify whether this affects the claim.</p>'
-            )
-        pkgs = data.get("external_packages") or []
-        third_party = [p for p in pkgs if p.get("third_party")]
-        if third_party:
-            items = "".join(
-                f'<li><code>{esc(p["name"])}</code> ({esc(p["rev"][:12])})'
-                + (f' · {esc(p["url"])}' if p.get("url") else "")
-                + '</li>'
-                for p in third_party
-            )
-            parts.append(
-                '<section><h2>Third-party external dependencies</h2>'
-                '<p>This Lean package depends on non-Mathlib external repositories. Review any definitions or lemmas imported from them.</p>'
-                f'<ul>{items}</ul></section>'
-            )
-        return "".join(parts)
+        return ''.join(f'<details><summary>{esc(s["name"])} · {esc(s["file"])} L{s["lines"][0]}</summary>'
+                       f'<pre>{esc(s["text"])}</pre></details>' for s in items)
     def columns(view):
         return ('<div class="columns"><section><h2>Paper theorem</h2>'+para(view["paper_reading"])+
                 para(view["paper_refs"])+'<details><summary>Original manuscript passage</summary><pre>'+esc(view["excerpt"])+'</pre></details></section>'
                 '<section><h2>What Lean proved</h2><small>Mathematical reading of the audited Lean statement</small>'+para(view["lean_reading"] or "The agent has not supplied a current independent reading.")+
                 para(view["lean_refs"])+'</section></div>')
     body=f'<p>{esc(v["edition"])} · {cid}</p><h1>{esc(data["title"])}</h1>'
-    if data.get("basis") == "supplied":
-        supp_href = f'../{esc(data["supplement_url"])}' if data.get("supplement_url") else "../supplement.md"
-        badge_lead = ("Lean checked (proof supplied outside manuscript)" if data["checked"]
-                      else "Proof supplied outside manuscript")
-        body+=(f'<aside class="confirmation-warning"><h2>{esc(badge_lead)}</h2>'
-               '<p>The manuscript states this claim without a complete written proof (for example, an unproved remark or skipped step); '
-               f'Lean supplies the argument outside the PDF. <a href="{supp_href}">Open supplement.md</a>.</p></aside>')
-    if data.get("conditional"):
-        assumed_text = ", ".join(esc(a) for a in data.get("assumes", []))
-        body+=(f'<p><strong>Conditional (assumes {assumed_text})</strong> · Lean checked this claim assuming '
-               'unproved prerequisite statement(s). It upgrades to Lean checked once those prerequisites close.</p>')
-    elif data.get("statement_checked") and not data["checked"]:
+    if data.get("statement_checked") and not data["checked"]:
         body+='<p><strong>Statement drafted (proof in progress)</strong> · Lean checked the statement definitions; the proof is not closed yet.</p>'
-    if data.get("needs_author_confirmation"):
-        body+=('<aside class="confirmation-warning"><h2>Needs author confirmation</h2>'
-               '<p>This comparison records an unattended reading (chosen reading, added hypothesis, or restriction). '
-               'Confirm it below to approve, or report a difference.</p></aside>')
-    if data.get("needs_author_confirmation_via"):
-        via_links = ", ".join(
-            f'<a href="../{esc(item["review_url"])}">{esc(item["reference"])}</a>'
-            for item in data["needs_author_confirmation_via"]
-        )
-        body+=(f'<aside class="confirmation-warning"><h2>Needs author confirmation (upstream dependency)</h2>'
-               f'<p>This claim depends on unconfirmed unattended reading(s) in: {via_links}.</p></aside>')
     body+=para(notice)+para(data["assessment"])
-    body+=metadata_panel()
     body+=default_panel(data.get("defaults", []), v)
     if data["stronger_result"]:
         body+='<aside id="scope-note"><h2>Lean proves more</h2>'+para(data["stronger_result"])+'</aside>'
@@ -238,28 +146,13 @@ def render(data,secret=None,notice=""):
 def queue(entries):
     from atlas import esc
     def status_label(d):
-        parts = []
         if d["approved"]:
-            parts.append(BADGE)
-        elif d.get("preapproved"):
-            parts.append("Statement approved (proof in progress)")
-        elif d.get("conditional"):
-            parts.append(f'Conditional (assumes {", ".join(d.get("assumes", []))}) · {d["assessment"]}')
-        elif d.get("statement_checked") and not d["checked"]:
-            parts.append("Statement drafted (proof in progress) · " + d["assessment"])
-        else:
-            parts.append(d["assessment"])
-        if d.get("basis") == "supplied":
-            parts.append("Proof supplied outside manuscript")
-        sv = d.get("step_verification")
-        if sv and sv.get("verified") and sv.get("badge"):
-            parts.append(sv["badge"])
-        if d.get("needs_author_confirmation"):
-            parts.append("Needs author confirmation")
-        elif d.get("needs_author_confirmation_via"):
-            refs = ", ".join(item["reference"] for item in d["needs_author_confirmation_via"])
-            parts.append(f"Needs author confirmation (depends on {refs})")
-        return " · ".join(parts)
+            return BADGE
+        if d.get("preapproved"):
+            return "Statement approved (proof in progress)"
+        if d.get("statement_checked") and not d["checked"]:
+            return "Statement drafted (proof in progress) · " + d["assessment"]
+        return d["assessment"]
     rows="".join(f'<li><a href="{review_url(d["id"])}">{esc(d["title"])}</a><br>'
                  f'{esc(status_label(d))} · {esc(d["actor"])}: {esc(d["next"])}</li>' for d in entries)
     return document("Author review",'<h1>Author review</h1><p>Compare the paper and the formal statement. Human review is optional.</p>'
