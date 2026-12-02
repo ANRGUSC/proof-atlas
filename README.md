@@ -2,6 +2,9 @@
 
 Proof Atlas is a skill for turning a mathematics paper into a website where readers can follow a theorem from its manuscript statement to its Lean proof and inspect the evidence that the proof checked. The explorer and progress dashboard are available from the first build and update as the formalization advances. [Explore a finished atlas](https://anrgusc.github.io/markov-block-hierarchy-proof-atlas/).
 
+- **Companion Auditor:** [**cLEANsheet**](https://anrgusc.github.io/cLEANsheet/) ([GitHub](https://github.com/ANRGUSC/cLEANsheet)) — deterministic, zero-LLM static hygiene & clean-room kernel auditor for Lean 4 repositories.
+- **Research Basis:** Partly inspired by **Moeller & Krishnamachari (2026)**, [*Lean Adoption in Engineering Research*](https://github.com/ANRGUSC/lean-engineering-study/releases/download/papers-latest/lean-adoption-2026.pdf) ([GitHub & Replication Archive](https://github.com/ANRGUSC/lean-engineering-study)).
+
 [![The Markov paper’s Folio homepage, showing its featured variance-limit theorem, a manuscript figure, and a contents list with GitHub verification badges.](docs/markov-folio.png)](https://anrgusc.github.io/markov-block-hierarchy-proof-atlas/)
 
 ## Start here
@@ -41,6 +44,26 @@ Bhaskar Krishnamachari’s *A Block Hierarchy for Rate-Distortion and Dispersion
 
 The audit checks the declaration’s kernel `.thmInfo` kind, type, and axioms; keeps `Statements/` and `Routine/` isolated from proofs (with optional pure-external `Prelude.lean`); and statically scans audited Lean files before building to reject metaprogramming escape hatches (`unsafe`, `@[implemented_by]`, `@[extern]`, `@[csimp]`, `#eval`, `run_cmd`, custom `elab`/`macro`) and custom notation inside `Statements/` (upstream Mathlib notation still works). GitHub CI (`verify_ci.py`) enforces full parity with these local checks via per-package batched builds (`audit_batch`). Standard checks catch mistakes by an honest agent and block common bypasses, but they are not a substitute for an adversarial verifier. For untrusted proof files or multi-kernel assurance, generate the hash-locked `Challenge.lean`/`Solution.lean` harness with `python <skill>/scripts/atlas.py challenge <project-folder>` and enable `hosting.lean_ci_level: "paranoid"` to replay proofs offline through independent checkers such as the Lean FRO’s [Comparator](https://github.com/leanprover/comparator), `lean4checker`, or Lean ≥ v4.35.0 `lake check --paranoid`.
 
+## Methodology, Companion Tools & Citation
+
+**Empirical motivation.** Proof Atlas’s verification methodology—separating `Statements/` from proofs, static metaprogramming hygiene scanning, default-value hazard flagging, kernel-extracted claim dependency grounding, deterministic verification manifests (`dist/VERIFICATION.md`), and structured human correspondence review—was partly inspired by the reproducibility and semantic-fidelity failure modes documented in our empirical study of 12,613 engineering arXiv preprints: **Moeller & Krishnamachari (2026)**, *“Lean Adoption in Engineering Research: A Longitudinal Empirical Study of arXiv Preprints and Formal Proof Artifacts”* ([Latest Paper PDF](https://github.com/ANRGUSC/lean-engineering-study/releases/download/papers-latest/lean-adoption-2026.pdf) · [GitHub & Replication Archive](https://github.com/ANRGUSC/lean-engineering-study)).
+
+**Companion tool: [cLEANsheet](https://anrgusc.github.io/cLEANsheet/) ([`ANRGUSC/cLEANsheet`](https://github.com/ANRGUSC/cLEANsheet)).** While Proof Atlas focuses on *authoring* statement-locked Lean 4 formalizations, interactive Folio reading, and human paper-to-Lean correspondence review, **cLEANsheet** is our deterministic, zero-LLM companion auditor for independently checking any published Lean 4 GitHub repository (or double-blind `.zip` archive) for soundness hygiene, metaprogramming escape hatches, build reproducibility, proof bloat, and Sigstore-attested offline clean-room kernel builds (`Verified Gold`). Every public GitHub Proof Atlas manifest (`dist/VERIFICATION.md`) automatically includes a direct link to audit the repository at its pinned commit on cLEANsheet.
+
+### Citation
+
+If Proof Atlas or its verification methodology supports your research or formalization workflow, please consider citing the companion empirical study ([Latest Paper PDF](https://github.com/ANRGUSC/lean-engineering-study/releases/download/papers-latest/lean-adoption-2026.pdf)):
+
+```bibtex
+@misc{moeller2026lean_engineering,
+  author       = {Moeller, Scott and Krishnamachari, Bhaskar},
+  title        = {Lean Adoption in Engineering Research: A Longitudinal Empirical Study of arXiv Preprints and Formal Proof Artifacts},
+  year         = {2026},
+  howpublished = {Working paper},
+  url          = {https://github.com/ANRGUSC/lean-engineering-study/releases/download/papers-latest/lean-adoption-2026.pdf}
+}
+```
+
 ## Credits
 
-Scott Moeller and Bhaskar Krishnamachari created Proof Atlas.
+Scott Moeller (Independent Researcher) and Bhaskar Krishnamachari ([Autonomous Networks Research Group (ANRG)](https://anrg.usc.edu/), Viterbi School of Engineering, University of Southern California) created Proof Atlas.
