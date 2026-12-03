@@ -254,6 +254,166 @@ class LessonsImportInventoryAndCliTests(unittest.TestCase):
             self.assertIn("poppler-utils", err.getvalue())
             self.assertIn("python3-fitz", err.getvalue())
 
+    def test_unlabeled_claim_hint_and_algorithm_scan(self):
+        tex = (
+            "\\begin{theorem}\n"
+            "  \\begin{align}\\label{eqn:stat_dist}\n"
+            "    \\pi(s) = 1/Z\n"
+            "  \\end{align}\n"
+            "\\end{theorem}\n"
+            "% \\begin{algorithm}\n"
+            "% \\caption{Commented Draft}\n"
+            "% \\end{algorithm}\n"
+            "\\begin{algorithm}\n"
+            "\\caption{\\textbf{Throughput Calculation} $(G, p, T)$}\n"
+            "\\label{alg:throughput}\n"
+            "\\State Compute matrix\n"
+            "\\end{algorithm}\n"
+        )
+        with self.assertRaisesRegex(
+            ValueError,
+            r"paper\.tex:1: assign a stable source mapping.*--source-map paper\.tex:1=eqn:stat_dist",
+        ):
+            list(atlas.inventory(tex, "paper.tex", ["theorem"]))
+
+        tex_no_inner = "\\begin{lemma}\nNo inner label at all.\n\\end{lemma}\n"
+        with self.assertRaisesRegex(
+            ValueError,
+            r"paper\.tex:1: assign a stable source mapping.*--source-map paper\.tex:1=lemma_line1",
+        ):
+            list(atlas.inventory(tex_no_inner, "paper.tex", ["lemma"]))
+
+        algos = import_arxiv.scan_algorithm_candidates(tex, "paper.tex")
+        self.assertEqual(len(algos), 1)
+        self.assertEqual(algos[0]["id"], "alg:throughput")
+        self.assertEqual(algos[0]["title"], "Throughput Calculation $(G, p, T)$")
+        self.assertEqual((algos[0]["start_line"], algos[0]["end_line"]), (9, 13))
+
+    def test_identify_untitled_ieeetran_and_section_numbered_headings(self):
+        claims = [
+            {
+                "id": "lemma:markov",
+                "kind": "lemma",
+                "title": "lemma:markov",
+                "excerpt": "\\begin{lemma}\\label{lemma:markov}\nLet $X_0, U_1$ be independent discrete random variables.\n\\end{lemma}",
+                "adjacent_proof": False,
+            },
+            {
+                "id": "thm:stat_dist",
+                "kind": "theorem",
+                "title": "thm:stat_dist",
+                "excerpt": "\\begin{theorem}\nFor $T=2$, the stationary distribution is given by product form.\n\\end{theorem}",
+                "adjacent_proof": False,
+            },
+            {
+                "id": "prop:sec_num",
+                "kind": "proposition",
+                "title": "prop:sec_num",
+                "excerpt": "\\begin{proposition}\\label{prop:sec_num}\nEvery finite irreducible aperiodic chain converges exponentially fast.\n\\end{proposition}",
+                "adjacent_proof": False,
+            },
+        ]
+        pages = [
+            "Introduction text mentioning Lemma 1 that we prove later.",
+            "Section V.\nLemma 1. Let X0, U1 be independent discrete random variables.\n"
+            "From Lemma 1 we deduce Markovity.\n"
+            "Theorem 1. For T = 2, the stationary distribution is given by product form.\n",
+            "Section VI.\nProposition 6.2: Every finite irreducible aperiodic chain converges exponentially fast.\n",
+        ]
+        names = {"lemma": "Lemma", "theorem": "Theorem", "proposition": "Proposition"}
+        notes, _ = import_arxiv.identify(claims, pages, names)
+        self.assertEqual(notes["lemma:markov"], {"reference": "Lemma 1", "page": 2})
+        self.assertEqual(notes["thm:stat_dist"], {"reference": "Theorem 1", "page": 2})
+        self.assertEqual(notes["prop:sec_num"], {"reference": "Proposition 6.2", "page": 3})
+
+    def test_add_edit_cli_verbatim_tex_verification_and_lessons_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            tex_body = (
+                "\\begin{theorem}\\label{thm:alg}\n"
+                "\\If{$tx_i = 1$}\n"
+                "  \\State $\\text{succMat}[s_t, i] \\gets \\text{succMat}[s_t, i] + succP$\n"
+                "\\EndIf\n"
+                "\\end{theorem}\n"
+            )
+            _write(root, "paper/main.tex", tex_body)
+            _write(root, "paper/paper.pdf", b"%PDF-1.4\n%%EOF\n")
+            with patch.object(import_arxiv, "pdf_pages", return_value=[]):
+                atlas.init_project(
+                    root,
+                    tex_paths=["paper/main.tex"],
+                    pdf_path="paper/paper.pdf",
+                    title="Verbatim Edit Test",
+                    edition="arXiv:2503.09869v1",
+                )
+
+            script = Path(__file__).resolve().parents[1] / "scripts" / "atlas.py"
+            # Fails closed when shell-expanded / mangled quote is not in TeX.
+            bad = subprocess.run(
+                [
+                    sys.executable, str(script), "add-edit", str(root),
+                    "--key", "alg-guard", "--edit-claim", "thm:alg",
+                    "--edit-location", "L2",
+                    "--edit-original", "\\If{ = 1$}",
+                    "--edit-replacement", "\\If{$tx_i = 1$ and silent}",
+                    "--edit-reason", "Missing guard",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("not found verbatim", bad.stderr)
+
+            # Succeeds when verbatim quote is passed via file (no shell expansion risk).
+            orig_file = root / "orig.tex"
+            repl_file = root / "repl.tex"
+            orig_file.write_text("\\If{$tx_i = 1$}", encoding="utf-8")
+            repl_file.write_text("\\If{$tx_i = 1$ and $tx_j = 0$}", encoding="utf-8")
+            ok = subprocess.run(
+                [
+                    sys.executable, str(script), "add-edit", str(root),
+                    "--key", "alg-guard", "--edit-claim", "thm:alg",
+                    "--edit-location", "L2",
+                    "--edit-original-file", str(orig_file),
+                    "--edit-replacement-file", str(repl_file),
+                    "--edit-reason", "Missing neighbor silence guard",
+                ],
+                capture_output=True, text=True, check=True,
+            )
+            payload = json.loads(ok.stdout)
+            self.assertTrue(payload["updated"])
+            self.assertEqual(payload["entry"]["original"], "\\If{$tx_i = 1$}")
+            edits_doc = json.loads((root / "manuscript-edits.json").read_text(encoding="utf-8"))
+            self.assertIn("alg-guard", edits_doc["edits"])
+
+            # Optional --no-verify-original allows non-TeX/PDF-only notes.
+            subprocess.run(
+                [
+                    sys.executable, str(script), "add-edit", str(root),
+                    "--key", "pdf-fig-note", "--edit-claim", "thm:alg",
+                    "--edit-location", "Fig. 1",
+                    "--edit-original", "Figure caption typo only in PDF",
+                    "--edit-replacement", "Corrected caption",
+                    "--edit-reason", "PDF check",
+                    "--no-verify-original",
+                ],
+                capture_output=True, text=True, check=True,
+            )
+
+            # release_check surfaces optional lessons_learned check without blocking ready=True.
+            _write(root, "README.md", "# Demo\nRun `lake build`.\nAI-assisted formalization.\n")
+            _write(root, "LICENSE", "MIT\n")
+            _write(root, "CITATION.cff", "cff-version: 1.2.0\n")
+            atlas.manifest(root, write=True)
+            rc1 = atlas.release_check(root)
+            self.assertTrue(rc1["ready"])
+            by_check = {c["check"]: c for c in rc1["checks"]}
+            self.assertFalse(by_check["lessons_learned"]["ok"])
+            self.assertFalse(by_check["lessons_learned"]["required"])
+            _write(root, "lessons-learned.md", "# Lessons Learned\n")
+            rc2 = atlas.release_check(root)
+            by_check2 = {c["check"]: c for c in rc2["checks"]}
+            self.assertTrue(by_check2["lessons_learned"]["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

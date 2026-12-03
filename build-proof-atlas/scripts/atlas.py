@@ -130,7 +130,13 @@ def inventory(text, filename, envs, *, source_mappings=None, matched_mappings=No
                         raise ValueError(f"source_mappings[{key}]: title must be a non-empty string")
                     mapped_title = entry["title"].strip()
             else:
-                raise ValueError(f"{filename}:{line}: assign a stable source mapping for this unlabeled claim")
+                body_head = clean[start.end():end].split(r"\begin{proof}", 1)[0]
+                inner = re.search(r"\\label\{([^}]+)\}", body_head) or re.search(r"\\label\{([^}]+)\}", clean[start.end():end])
+                suggested = inner[1].strip() if inner and inner[1].strip() else f"{kind}_line{line}"
+                raise ValueError(
+                    f"{filename}:{line}: assign a stable source mapping for this unlabeled claim "
+                    f"(hint: pass --source-map {key}={suggested})"
+                )
             if matched_mappings is not None:
                 matched_mappings.add(key)
         stop = end + len(end_tag)
@@ -3372,6 +3378,13 @@ def release_check(root):
     add("verification_manifest", ver_ok,
         "dist/VERIFICATION.md present" if ver_ok else "Missing dist/VERIFICATION.md (run `atlas.py manifest .`)")
 
+    lessons_candidates = ("lessons-learned.md", "LESSONS_LEARNED.md", "proof-atlas-lessons.md")
+    lessons_found = next((name for name in lessons_candidates if (root / name).is_file()), None)
+    add("lessons_learned", bool(lessons_found),
+        f"{lessons_found} present" if lessons_found
+        else "No lessons-learned.md present (recommended by default to capture corrective feedback for Proof Atlas)",
+        required=False)
+
     tags = []
     if (root / ".git").exists():
         try:
@@ -3848,7 +3861,7 @@ def build(root, *, ci_receipt=None, commit=None, artifact_id=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=["init", "build", "assemble", "challenge", "manifest", "handoff", "release-check", "approve", "review", "review-inputs", "compare", "review-work"])
+    parser.add_argument("operation", choices=["init", "build", "assemble", "challenge", "manifest", "handoff", "release-check", "approve", "review", "review-inputs", "compare", "review-work", "add-edit"])
     parser.add_argument("project", type=Path)
     parser.add_argument("claims", nargs="*", help="approve: claim labels (default: every closed claim awaiting approval)")
     parser.add_argument("--by", help="approve: the author approving the statements. Only the author runs approve")
@@ -3877,10 +3890,18 @@ if __name__ == "__main__":
     parser.add_argument("--require-ci",action="store_true",help="review-work: verify receipt coverage for the current checkout commit")
     parser.add_argument("--format",choices=["text","markdown","latex","json"],default="text",help="manifest/handoff: output format printed to stdout")
     parser.add_argument("--propose-edit",action="store_true",help="manifest: propose a synchronized manuscript-edits.json entry with the LaTeX scope snippet")
-    parser.add_argument("--edit-location",default="",help="manifest --propose-edit: manuscript section/location for the proposed scope edit")
-    parser.add_argument("--edit-original",default="",help="manifest --propose-edit: quoted manuscript text being clarified or replaced")
-    parser.add_argument("--edit-reason",default="",help="manifest --propose-edit: rationale for the manuscript scope edit")
-    parser.add_argument("--edit-claim",default="manuscript",help="manifest --propose-edit: claim label or 'manuscript' for paper-wide scope")
+    parser.add_argument("--key",default="",help="add-edit: stable manuscript edit key in manuscript-edits.json")
+    parser.add_argument("--edit-location",default="",help="manifest/add-edit: manuscript section/location for the proposed edit")
+    parser.add_argument("--edit-original",default="",help="manifest/add-edit: quoted manuscript text being clarified or replaced")
+    parser.add_argument("--edit-original-file",type=Path,help="add-edit: UTF-8 file containing the verbatim original manuscript text")
+    parser.add_argument("--edit-replacement",default="",help="add-edit: proposed replacement manuscript text")
+    parser.add_argument("--edit-replacement-file",type=Path,help="add-edit: UTF-8 file containing the proposed replacement text")
+    parser.add_argument("--edit-reason",default="",help="manifest/add-edit: rationale for the manuscript edit")
+    parser.add_argument("--edit-claim",default="manuscript",help="manifest/add-edit: claim label or 'manuscript' for paper-wide scope")
+    parser.add_argument("--edit-status",default="Proposed",choices=["Suggested","Proposed","Draft requested","Draft ready","Applied"],help="add-edit: manuscript edit status")
+    parser.add_argument("--edit-evidence",default="",help="add-edit: draft path or revision URL")
+    parser.add_argument("--edit-review-id",default=None,help="add-edit: originating review event ID")
+    parser.add_argument("--no-verify-original",action="store_true",help="add-edit: skip verifying that --edit-original appears verbatim in bound TeX sources")
     args = parser.parse_args()
     try:
         if args.operation == "init":
@@ -3997,6 +4018,42 @@ if __name__ == "__main__":
                 raise ValueError("Supply one claim label and --readings FILE")
             reviews.save_comparison(args.project.resolve(),args.claims[0],json.loads(args.readings.read_bytes()))
             build_local(args.project.resolve())
+        elif args.operation == "add-edit":
+            root_path = args.project.resolve()
+            if not args.key.strip():
+                raise ValueError("Supply --key for add-edit")
+            if args.edit_original and args.edit_original_file:
+                raise ValueError("Use either --edit-original or --edit-original-file, not both")
+            if args.edit_replacement and args.edit_replacement_file:
+                raise ValueError("Use either --edit-replacement or --edit-replacement-file, not both")
+            original = (args.edit_original_file.read_text(encoding="utf-8-sig")
+                        if args.edit_original_file else args.edit_original)
+            replacement = (args.edit_replacement_file.read_text(encoding="utf-8-sig")
+                           if args.edit_replacement_file else args.edit_replacement)
+            proj = reviews.read(root_path / "project.json", {})
+            edition = args.edition or proj.get("edition", "")
+            if not edition:
+                raise ValueError("Supply --edition or configure edition in project.json")
+            key, entry, changed = manuscript_edits.propose(
+                root_path,
+                args.key,
+                claim=args.edit_claim,
+                edition=edition,
+                location=args.edit_location,
+                original=original,
+                replacement=replacement,
+                reason=args.edit_reason,
+                status=args.edit_status,
+                evidence=args.edit_evidence,
+                review_id=args.edit_review_id,
+                force=args.force,
+                verify_original=bool(original) and not args.no_verify_original,
+            )
+            import io
+            from contextlib import redirect_stdout
+            with redirect_stdout(io.StringIO()):
+                build_local(root_path)
+            print(json.dumps({"key": key, "updated": changed, "entry": entry}, ensure_ascii=False, indent=2))
         else:
             build(args.project.resolve(), ci_receipt=args.ci_receipt, commit=args.commit, artifact_id=args.artifact_id)
     except (ValueError, KeyError, OSError) as exc:
