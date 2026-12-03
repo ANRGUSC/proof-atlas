@@ -20,7 +20,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build explorer and dashboard from project records
         env:
           GH_TOKEN: ${{ github.token }}
@@ -65,7 +65,7 @@ jobs:
                   body = Path(log).read_bytes()
                   assert (root / "logs" / (sha256(body).hexdigest() + ".txt")).read_bytes() == body
           PY
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: dist
   deploy:
@@ -80,4 +80,4 @@ jobs:
     steps:
       - name: Publish
         id: publish
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5

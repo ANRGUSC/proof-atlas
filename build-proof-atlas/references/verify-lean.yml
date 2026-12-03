@@ -16,7 +16,7 @@ jobs:
       LEAN_NUM_THREADS: '2'
       MATHLIB_NO_CACHE_ON_UPDATE: '1'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Install Elan for the project's pinned Lean toolchains
@@ -60,7 +60,7 @@ jobs:
             echo "Network-isolated namespace unavailable on this runner; refusing to run paranoid CI with network access." >&2
             exit 1
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: lean-verification-${{ github.sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/lean-verification.json
