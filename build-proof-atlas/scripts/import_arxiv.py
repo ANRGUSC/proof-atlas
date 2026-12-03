@@ -15,7 +15,7 @@ import tarfile
 import tempfile
 from urllib.request import Request, urlopen
 
-from atlas import build, inventory
+from atlas import build, inventory, parse_source_map_specs
 
 
 ID = r"(?:\d{4}\.\d{4,5}|[a-z][a-z0-9.-]*/\d{7})"
@@ -273,11 +273,20 @@ def prepare(args, root):
             names[env] = printed
             if env.casefold() != canonical:
                 env_kinds[env] = canonical
+    source_mappings = parse_source_map_specs(getattr(args, "source_map", None))
+    matched_mappings = set()
     per_file, sources = {}, []
     for name in order:
         info = record_file("tex/" + name, files[name])
         sources.append(info)
-        per_file[name] = list(inventory(files[name].decode("utf-8-sig"), info["path"], sorted(names)))
+        per_file[name] = list(inventory(
+            files[name].decode("utf-8-sig"), info["path"], sorted(names),
+            source_mappings=source_mappings or None, matched_mappings=matched_mappings,
+        ))
+    if source_mappings:
+        unused = sorted(set(source_mappings) - matched_mappings)
+        if unused:
+            raise ValueError(f"source_mappings has unmatched key(s): {', '.join(unused)}")
     def manuscript_order(name):
         events = [(c["line"], False, c) for c in per_file[name]] + [
             (line, True, child) for line, child in includes[name]]
@@ -302,6 +311,8 @@ def prepare(args, root):
          claim_order=[c["id"] for c in claims], hosting={"decision":"pending"}, reader="reader.json", work={})
     if env_kinds:
         project_doc["environment_kinds"] = env_kinds
+    if source_mappings:
+        project_doc["source_mappings"] = source_mappings
     save(root/"project.json", project_doc)
     build(root)
     print(f"{len(notes)}/{len(claims)} unique PDF headings; {len(candidates)} dependency candidates.")
@@ -317,6 +328,8 @@ def main():
     parser.add_argument("--citation-details", help="Publication details following the edition, such as its date")
     parser.add_argument("--archive", type=Path)
     parser.add_argument("--pdf", type=Path)
+    parser.add_argument("--source-map", action="append", default=[],
+                        help="Stable mapping PATH:LINE=CLAIM_ID for an unlabeled theorem environment (repeatable)")
     parser.add_argument("--init-existing", action="store_true",
                         help="Initialize Proof Atlas inside an existing directory (fails if project.json already exists)")
     args = parser.parse_args()

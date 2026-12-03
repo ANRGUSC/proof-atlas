@@ -160,6 +160,87 @@ class LessonsImportInventoryAndCliTests(unittest.TestCase):
             self.assertTrue(rc_ok["ready"])
             self.assertEqual(rc_ok["missing_required"], [])
 
+    def test_source_mappings_and_extra_claims(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            tex_body = (
+                "\\documentclass{IEEEtran}\n"
+                "\\newtheorem{lemma}{Lemma}\n"
+                "\\newtheorem{theorem}{Theorem}\n"
+                "\\begin{document}\n"
+                "\\begin{lemma}\\label{lem:base}\n"
+                "Base lemma.\n"
+                "\\begin{proof}\n"
+                "See reference.\n"
+                "\\end{proof}\n"
+                "\\end{lemma}\n"
+                "Prose claim line 1.\n"
+                "Prose claim line 2.\n"
+                "\\begin{theorem}\n"
+                "Unlabeled theorem statement.\n"
+                "\\begin{proof}\n"
+                "Detailed balance holds.\n"
+                "\\end{proof}\n"
+                "\\end{theorem}\n"
+                "\\end{document}\n"
+            )
+            _write(root, "manuscript/main.tex", tex_body)
+            _write(root, "manuscript/paper.pdf", b"%PDF-1.4\n%%EOF\n")
+
+            # Fails closed when unlabeled theorem has no source mapping.
+            with self.assertRaisesRegex(ValueError, "manuscript/main.tex:13: assign a stable source mapping"):
+                atlas.init_project(
+                    root,
+                    tex_paths=["manuscript/main.tex"],
+                    pdf_path="manuscript/paper.pdf",
+                    title="Unlabeled Test",
+                )
+
+            # Succeeds with source_mappings and extra_claims.
+            with patch.object(import_arxiv, "pdf_pages", return_value=[]):
+                res = atlas.init_project(
+                    root,
+                    tex_paths=["manuscript/main.tex"],
+                    pdf_path="manuscript/paper.pdf",
+                    title="Unlabeled Test",
+                    source_mappings={"manuscript/main.tex:13": {"id": "thm:unlabeled", "title": "Stationary Distribution"}},
+                    extra_claims=[
+                        {
+                            "id": "claim:prose",
+                            "kind": "proposition",
+                            "title": "Prose Claim",
+                            "file": "manuscript/main.tex",
+                            "start_line": 11,
+                            "end_line": 12,
+                            "adjacent_proof": False,
+                        }
+                    ],
+                )
+            self.assertEqual(res["claims"], 3)
+            inv = json.loads((root / "dist/inventory.json").read_text(encoding="utf-8"))
+            by_id = {c["id"]: c for c in inv}
+            self.assertEqual(by_id["thm:unlabeled"]["title"], "Stationary Distribution")
+            self.assertTrue(by_id["thm:unlabeled"]["adjacent_proof"])
+            self.assertTrue(by_id["lem:base"]["adjacent_proof"])
+            self.assertEqual(by_id["claim:prose"]["excerpt"], "Prose claim line 1.\nProse claim line 2.")
+
+            # Fails closed on unmatched source_mappings key.
+            proj = json.loads((root / "project.json").read_text(encoding="utf-8"))
+            proj["source_mappings"]["manuscript/main.tex:999"] = "thm:ghost"
+            with self.assertRaisesRegex(ValueError, "unmatched key"):
+                atlas.manuscript_claims(root, proj)
+
+            # Fails closed on extra_claims referencing unbound file or out-of-range lines.
+            proj = json.loads((root / "project.json").read_text(encoding="utf-8"))
+            proj["extra_claims"][0]["file"] = "manuscript/other.tex"
+            with self.assertRaisesRegex(ValueError, "not in bound tex sources"):
+                atlas.manuscript_claims(root, proj)
+
+            proj = json.loads((root / "project.json").read_text(encoding="utf-8"))
+            proj["extra_claims"][0]["end_line"] = 999
+            with self.assertRaisesRegex(ValueError, "invalid line range"):
+                atlas.manuscript_claims(root, proj)
+
     def test_pdf_pages_warns_when_extractors_absent(self):
         with tempfile.TemporaryDirectory() as tmp:
             pdf = Path(tmp) / "p.pdf"
