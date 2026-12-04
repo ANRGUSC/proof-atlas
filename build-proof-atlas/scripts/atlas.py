@@ -221,10 +221,44 @@ def page(title, mast, body, watch=""):
 
 def proof_work_profile(project):
     scope = project.get("proof_work") or {}
-    profile = scope.get("profile", "thorough")
+    profile = project.get("lean-proof-generation", scope.get("profile", "thorough"))
     if profile not in ("thorough", "quick"):
         raise ValueError("proof_work.profile must be thorough or quick")
     return profile
+
+
+def review_timing(project):
+    timing = project.get("lean-proof-review", "batched")
+    if timing not in ("batched", "interactive"):
+        raise ValueError("lean-proof-review must be batched or interactive")
+    return timing
+
+
+def add_workflow_options(parser):
+    parser.add_argument("--lean-proof-generation", choices=("thorough", "quick"))
+    parser.add_argument("--lean-proof-review", choices=("batched", "interactive"))
+
+
+def workflow_settings(project, generation=None, timing=None, *, prompt=False):
+    if prompt and generation is None and timing is None and sys.stdin.isatty():
+        options = (("thorough", "batched"), ("thorough", "interactive"),
+                   ("quick", "batched"), ("quick", "interactive"))
+        print("How would you like Proof Atlas to work on this paper?", file=sys.stderr)
+        print("Thorough pursues full proofs and compares the arguments. Quick attempts tractable proofs first.\n"
+              "Batched collects mathematical questions. Interactive raises them as they arise.", file=sys.stderr)
+        for i, (depth, review) in enumerate(options, 1):
+            print(f"{i}. {depth} generation, {review} author review", file=sys.stderr)
+        while True:
+            print("Choice [1]: ", end="", file=sys.stderr, flush=True)
+            try:
+                choice = input().strip() or "1"
+            except EOFError:
+                choice = "1"
+            if choice in ("1", "2", "3", "4"):
+                generation, timing = options[int(choice) - 1]
+                break
+    return {"lean-proof-generation": generation or proof_work_profile(project),
+            "lean-proof-review": timing or review_timing(project)}
 
 
 def proof_work_description(project, claims, *, closed_results=None):
@@ -248,8 +282,10 @@ def proof_work_description(project, claims, *, closed_results=None):
         text = f"One claim. Work through {selected['title']} ({selected['id']}) and its prerequisites, then stop for the author."
     else:
         raise ValueError("proof_work.mode must be paper or claim")
+    timing = review_timing(project)
     if profile == "quick" and not is_complete:
-        text = "Quick triage profile (hands-off). " + text + " Deferred checks and conditional assumptions stay explicitly badged."
+        text = "Quick triage profile. " + text + " Deferred checks and conditional assumptions stay explicitly badged."
+    text += f" Proof generation: {profile}. Author review: {timing}."
     if scope.get("paused"):
         return "Paused by the author. Saved scope: " + text
     return text
@@ -1443,7 +1479,7 @@ def _collect_claim_states(root, project, claims, *, ci=None):
             conditional=is_conditional,
             assumes=[item["reference"] for item in assumed_items] if is_conditional else (),
             basis=basis, proof_metrics=metrics, distilled=distilled, undistilled=undistilled,
-            supplement_url=supp_url, step_verification=step_verif,
+            supplement_url=supp_url, step_verification=step_verif, detached_proof=(proof_loc, proof_exc),
         )
         rd["witness"] = reviews.witness_source(root, w, audit) if audit else None
         machine_verified = False
@@ -2354,10 +2390,10 @@ def review_work(root, labels=(), *, require_ci=False, ci_receipt=None):
         raise ValueError("Unknown review-work claim")
     selected = list(dict.fromkeys(labels or [c["id"] for c in claims]))
     selected_set = set(selected)
-    report = {"scope": project.get("proof_work"), "profile": proof_work_profile(project),
+    report = {"scope": project.get("proof_work"), "profile": proof_work_profile(project), **workflow_settings(project),
               "lean_ci_level": lean_ci_level(project),
               "agent_tasks": [], "author_questions": [],
-              "conditional_claims": [],
+              "proof_review_tasks": [], "conditional_claims": [],
               "uncommitted_delivery_files": [], "ci_pending": [], "witness_search": {}}
     ci = None
     if require_ci:
@@ -2399,6 +2435,13 @@ def review_work(root, labels=(), *, require_ci=False, ci_receipt=None):
                 or needs_gate1_review or packet.get("needs_author_confirmation")):
             key = "author_questions" if packet["actor"]=="Author" else "agent_tasks"
             report[key].append(dict(claim=cid, issue=packet["issue"], next=packet["next"]))
+        proof = packet["proof_alignment"]
+        if packet["proof_binding"] and proof is None and report["profile"] == "thorough":
+            report["proof_review_tasks"].append(dict(claim=cid, next="Compare the manuscript argument with the audited proof."))
+        elif proof and proof["route"] == "unresolved" and proof["actor"] == "Proof agent":
+            report["proof_review_tasks"].append(dict(claim=cid, next=proof["next"]))
+        elif proof and proof["route"] == "unresolved" and proof["actor"] == "Author":
+            report["author_questions"].append(dict(claim=cid, issue=proof["summary"], next=proof["next"]))
         if require_ci and work.get("status")=="closed":
             evidence = (ci or {}).get("claims", {}).get(cid, {})
             digest = hashlib.sha256(local(root,work["closure"]["audit"]).read_bytes()).hexdigest()
@@ -2413,6 +2456,10 @@ def review_work(root, labels=(), *, require_ci=False, ci_receipt=None):
                     or (packet["view"]["bindings"]["statement"] and
                         evidence.get("statement_sha256")!=packet["view"]["bindings"]["statement"])):
                 report["ci_pending"].append(cid)
+    groups = reviews.author_question_groups([rec["rd"] for rec in all_records])
+    report["author_question_groups"] = [
+        group for group in groups if selected_set.intersection(group["claims"] + group["dependents"])
+    ]
     book, edits = manuscript_edits.inventory(root)
     for key,item in edits.items():
         in_scope = item["claim"] in selected_set or (not labels and item["claim"] not in by_id)
@@ -3125,7 +3172,7 @@ def parse_source_map_specs(specs):
 
 def init_project(root, *, tex_paths, pdf_path, title, edition="", publication="",
                  authors=(), citation_details="", environments=(), source_mappings=None,
-                 extra_claims=None, force=False):
+                 extra_claims=None, force=False, generation=None, timing=None, prompt=False):
     """Bootstrap project.json, reader.json, and import-review.json in place inside an existing repo."""
     import import_arxiv
 
@@ -3204,6 +3251,8 @@ def init_project(root, *, tex_paths, pdf_path, title, edition="", publication=""
         reader="reader.json",
         work={},
     )
+    previous = reviews.read(project_file, {}) if force else {}
+    project_doc.update(workflow_settings(previous, generation, timing, prompt=prompt and not previous))
     if publication:
         project_doc["publication"] = publication
     if env_kinds:
@@ -3273,7 +3322,7 @@ def generate_handoff(root, *, write=False):
                     pass
 
     next_targets = []
-    for task in rw.get("agent_tasks", []):
+    for task in rw["agent_tasks"] + rw["proof_review_tasks"]:
         next_targets.append(f"{task.get('claim', '?')}: {task.get('next', '')}")
     for cid in order:
         w = work.get(cid, {})
@@ -3293,7 +3342,7 @@ def generate_handoff(root, *, write=False):
         + (f", {head_res['open']} open" if head_res["open"] else "")
         + f" · All results {all_res['unconditionally_closed'] + all_res['closed_with_difference']}/{all_res['total']} proved"
         + f" · Witnesses {all_res['with_witness']}/{all_res['total']}"
-        + f" · Profile `{profile}` · CI `{ci_lvl}`"
+        + f" · Profile `{profile}` · Review `{review_timing(project)}` · CI `{ci_lvl}`"
     )
 
     md_lines = [
@@ -3314,10 +3363,14 @@ def generate_handoff(root, *, write=False):
         dist_bit = " · distilled" if w.get("distilled") is True else ""
         md_lines.append(f"- **{ref}** (`{cid}`): `{st}`{sha_bit}{assumes_bit}{dist_bit}")
 
-    if rw.get("author_questions"):
+    if rw["author_question_groups"]:
         md_lines.extend(["", "## Author Questions (Non-Blocking unless Held)", ""])
-        for q in rw["author_questions"]:
-            md_lines.append(f"- `{q['claim']}`: {q.get('issue', '')} — *Next:* {q.get('next', '')}")
+        for group in rw["author_question_groups"]:
+            md_lines.append(f"- {group['question']}")
+            for item in group["items"]:
+                md_lines.append(f"  - `{item['claim']}` ({item['kind']}): {item['case']} {item['choices']}")
+            if group["dependents"]:
+                md_lines.append("  - Affected dependents: " + ", ".join(group["dependents"]))
 
     if next_targets:
         md_lines.extend(["", "## Next Actions", ""])
@@ -3336,7 +3389,9 @@ def generate_handoff(root, *, write=False):
         f"Read `HANDOFF.md`, `project.json`, and run `atlas.py review-work .` first. "
         f"Authorized scope: {scope_desc} (profile: `{profile}`, lean_ci_level: `{ci_lvl}`). "
         f"Current state: {status_line}. "
-        f"Standing invariants: DO NOT edit `Statements/` (preserve Gate-1 `statement.sha256` fingerprints); "
+        f"DO NOT edit `Statements/` to simplify proof search. When a correspondence repair changes a statement, repeat Gate 1, "
+        f"repair the affected proofs and re-audit dependents before reusing evidence. "
+        f"Standing invariants: "
         f"keep `Prelude.lean` narrow and `Routine/` isolated; commit atomically at each audited milestone; "
         f"halt cleanly near ~40% context with refreshed `atlas.py build`, `atlas.py manifest`, and `atlas.py handoff . --write`. "
         f"Immediate focus: {focus_label}."
@@ -3589,7 +3644,8 @@ def build(root, *, ci_receipt=None, commit=None, artifact_id=None):
                             assumes=[item["reference"] for item in assumed_items] if is_conditional else (),
                             basis=basis, proof_metrics=metrics, distilled=distilled,
                             undistilled=undistilled, supplement_url=supp_url,
-                            step_verification=step_verif)
+                            step_verification=step_verif, detached_proof=(proof_loc, proof_exc))
+        entry["proof_alignment"] = rd["proof_alignment"]
         rd["page"] = entry.get("page")
         rd["sources"] = reviews.exact_sources(root,w,active_audit) if active_audit else []
         rd["witness"] = reviews.witness_source(root,w,active_audit) if active_audit else None
@@ -3897,7 +3953,7 @@ def build(root, *, ci_receipt=None, commit=None, artifact_id=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=["init", "build", "assemble", "challenge", "manifest", "handoff", "release-check", "approve", "review", "review-inputs", "compare", "review-work", "add-edit"])
+    parser.add_argument("operation", choices=["init", "configure", "build", "assemble", "challenge", "manifest", "handoff", "release-check", "approve", "review", "review-inputs", "compare", "review-work", "add-edit"])
     parser.add_argument("project", type=Path)
     parser.add_argument("claims", nargs="*", help="approve: claim labels (default: every closed claim awaiting approval)")
     parser.add_argument("--by", help="approve: the author approving the statements. Only the author runs approve")
@@ -3938,7 +3994,10 @@ if __name__ == "__main__":
     parser.add_argument("--edit-evidence",default="",help="add-edit: draft path or revision URL")
     parser.add_argument("--edit-review-id",default=None,help="add-edit: originating review event ID")
     parser.add_argument("--no-verify-original",action="store_true",help="add-edit: skip verifying that --edit-original appears verbatim in bound TeX sources")
+    add_workflow_options(parser)
     args = parser.parse_args()
+    if (args.lean_proof_generation or args.lean_proof_review) and args.operation not in ("init", "configure"):
+        parser.error("Use init or configure to select proof generation and review settings")
     try:
         if args.operation == "init":
             result = init_project(
@@ -3953,8 +4012,19 @@ if __name__ == "__main__":
                 environments=args.env,
                 source_mappings=parse_source_map_specs(args.source_map),
                 force=args.force,
+                generation=args.lean_proof_generation, timing=args.lean_proof_review, prompt=True,
             )
             print(json.dumps(result, ensure_ascii=False, indent=2))
+        elif args.operation == "configure":
+            root = args.project.resolve()
+            with reviews.project_lock(root):
+                path = root / "project.json"
+                project = json.loads(path.read_text(encoding="utf-8-sig"))
+                settings = workflow_settings(project, args.lean_proof_generation, args.lean_proof_review)
+                if args.lean_proof_generation or args.lean_proof_review:
+                    project.update(settings)
+                    atomic(path, (json.dumps(project, ensure_ascii=False, indent=2) + "\n").encode())
+            print(json.dumps(settings))
         elif args.operation == "assemble":
             report = assemble(args.project.resolve(), package=args.package, run_audit=args.audit)
             print(json.dumps(report, ensure_ascii=False, indent=2))
@@ -4013,7 +4083,7 @@ if __name__ == "__main__":
         elif args.operation == "review-work":
             report = review_work(args.project.resolve(),args.claims,require_ci=args.require_ci,ci_receipt=args.ci_receipt)
             print(json.dumps(report,ensure_ascii=False,indent=2))
-            if args.check and (report["agent_tasks"] or report["uncommitted_delivery_files"] or report["ci_pending"]):
+            if args.check and (report["agent_tasks"] or report["proof_review_tasks"] or report["uncommitted_delivery_files"] or report["ci_pending"]):
                 sys.exit(1)
         elif args.operation == "approve":
             reviews.terminal(args.project.resolve(), args.claims, args.by or "")
@@ -4028,12 +4098,9 @@ if __name__ == "__main__":
             packet = {"bindings":data["view"]["bindings"]}
             if args.side != "lean":
                 packet["paper"] = data["view"]["excerpt"]
-                proj = reviews.read(root_path / "project.json", {})
-                if proj.get("reader"):
-                    rmat = reviews.read(local(root_path, proj["reader"]), {})
-                    ploc, pexc = resolve_detached_proof(root_path, (rmat.get("claims") or {}).get(args.claims[0]))
-                    if ploc or pexc:
-                        packet["detached_proof"] = {k: v for k, v in (("location", ploc), ("excerpt", pexc)) if v}
+                packet["paper_source"] = data["paper_source"]
+                if data["detached_proof"]:
+                    packet["detached_proof"] = data["detached_proof"]
             if args.side != "paper":
                 packet["lean"] = data["sources"]
                 packet["defaults"] = data["defaults"]
@@ -4045,7 +4112,11 @@ if __name__ == "__main__":
                     packet["noncomputable_constants"] = data["noncomputable_constants"]
                 if data.get("external_packages"):
                     packet["external_packages"] = data["external_packages"]
+                if data["proof_binding"]:
+                    packet["proof_declaration"] = data["proof_declaration"]
+                    packet["proof_files"] = data["proof_files"]
             if not args.side:
+                packet["proof_binding"] = data["proof_binding"]
                 packet["reported_differences"] = [e["id"] for e in data["events"] if e["decision"]=="difference"]
             # This JSON is piped to independent readers, including on Windows legacy code pages.
             print(json.dumps(packet, indent=2))

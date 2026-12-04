@@ -77,9 +77,42 @@ def history(root, cid):
     return book["claims"].get(cid, [])
 
 
+PROOF_ROUTES = ("aligned", "different route", "supplied", "unresolved")
+
+
+def validate_author_decision(decision):
+    if not isinstance(decision, dict) or any(
+        not isinstance(decision.get(k), str) or not decision[k].strip()
+        for k in ("key", "question", "case", "choices")
+    ):
+        raise ValueError("Give a shared decision key, question, concrete case and consequences of the choices")
+
+
+def validate_proof_alignment(finding, binding):
+    if not isinstance(finding, dict) or not binding or finding.get("binding") != binding:
+        raise ValueError("Proof or manuscript evidence changed; repeat the proof comparison")
+    if finding.get("route") not in PROOF_ROUTES:
+        raise ValueError("Choose a proof route: " + ", ".join(PROOF_ROUTES))
+    fields = ["summary", "paper_refs", "lean_refs"]
+    if finding["route"] == "unresolved":
+        fields.append("next")
+        if finding.get("actor") not in ("Author", "Proof agent"):
+            raise ValueError("Give the unresolved proof question an actor")
+    if any(not isinstance(finding.get(k), str) or not finding[k].strip() for k in fields):
+        raise ValueError("Supply proof findings and references for both arguments")
+    if "author_decision" in finding:
+        validate_author_decision(finding["author_decision"])
+    steps = finding.get("steps")
+    if not isinstance(steps, list) or not steps or any(
+        not isinstance(step, dict) or any(not isinstance(step.get(k), str) or not step[k].strip()
+                                          for k in ("paper", "lean", "finding")) for step in steps
+    ):
+        raise ValueError("Describe the paper step, Lean derivation and finding for each consequential inference")
+
+
 def packet(root, project, claim, work, audit, comparison, events, checked, statement_checked=False,
            *, conditional=False, assumes=(), basis=None, proof_metrics=None,
-           distilled=None, undistilled=False, supplement_url="", step_verification=None):
+           distilled=None, undistilled=False, supplement_url="", step_verification=None, detached_proof=(None, None)):
     from atlas import statement_defaults
     from audit_lean import axiom_profile as format_axiom_profile
     has_audit = bool(checked or conditional or statement_checked)
@@ -93,6 +126,18 @@ def packet(root, project, claim, work, audit, comparison, events, checked, state
     keys = bindings(project, claim, audit)
     has_statement = bool(has_audit and keys["statement"])
     current = comparison and comparison.get("bindings") == keys and has_statement
+    proof_binding = None
+    if (checked or conditional) and has_statement:
+        proof_binding = digest([keys, audit["declaration"], audit["checked_inputs"], audit.get("assumes", []),
+                                (work.get("closure") or {}).get("package"), detached_proof])
+    proof = (comparison or {}).get("proof_alignment") if current else None
+    if proof is not None:
+        if not isinstance(proof, dict):
+            raise ValueError("Invalid proof alignment record")
+        if proof.get("binding") == proof_binding and proof_binding:
+            validate_proof_alignment(proof, proof_binding)
+        else:
+            proof = None
     fields = ("paper_reading", "lean_reading", "paper_refs", "lean_refs")
     if current:
         if comparison.get("result") not in ("match", "difference", "unsure") or any(
@@ -108,6 +153,8 @@ def packet(root, project, claim, work, audit, comparison, events, checked, state
     if "analysis" in comp:
         validate_analysis(comp["analysis"], comp["result"])
         view.update(analysis=comp["analysis"], result=comp["result"])
+    if comp.get("author_decision"):
+        view["author_decision"] = comp["author_decision"]
     if comp.get("needs_author_confirmation"):
         view["needs_author_confirmation"] = True
     stronger = comp.get("stronger_result", "")
@@ -167,6 +214,7 @@ def packet(root, project, claim, work, audit, comparison, events, checked, state
     return dict(id=claim["id"], title=claim["title"], view=view, version=version,
                 token=digest([version, comparison, last.get("id"), checked, bool(conditional), list(assumes),
                               bool(statement_checked), needs_author_confirmation, defaults]),
+                proof_binding=proof_binding, proof_alignment=proof,
                 events=events, defaults=defaults,
                 axiom_profile=axiom_prof, external_packages=ext_pkgs, noncomputable_constants=noncomp,
                 checked=checked, conditional=bool(conditional), assumes=list(assumes),
@@ -185,6 +233,40 @@ def packet(root, project, claim, work, audit, comparison, events, checked, state
                 assessment={"match":"Automated comparison found no discrepancy","difference":"Difference found",
                             "unsure":"Interpretation unresolved"}.get(comp.get("result"), "Comparison pending"),
                 issue=issue, actor=actor, next=step, resolution=comp.get("resolution",""))
+
+
+def author_question_groups(entries):
+    """Collect shared decisions without applying one claim's approval to another."""
+    groups = {}
+    affected = {}
+    for entry in entries:
+        for upstream in entry.get("needs_author_confirmation_via", []):
+            affected.setdefault(upstream["id"], []).append(entry["id"])
+    for entry in entries:
+        cid = entry["id"]
+        questions = []
+        if entry["actor"] == "Author":
+            cases = entry["view"].get("analysis", {}).get("cases", [])
+            boundary = " ".join(row["case"] + ": " + row["why"] for row in cases
+                                if row.get("kind") in CONFIRMATION_KINDS or row.get("needs_author_confirmation"))
+            questions.append(("statement", entry["view"], entry["issue"], boundary, entry["next"]))
+        proof = entry.get("proof_alignment")
+        if proof and proof["route"] == "unresolved" and proof["actor"] == "Author":
+            questions.append(("proof", proof, proof["summary"], proof["paper_refs"], proof["next"]))
+        for kind, source, question, case, choices in questions:
+            decision = source.get("author_decision", {})
+            key = ("shared", decision["key"]) if decision else (kind, cid)
+            question = decision.get("question", question)
+            group = groups.setdefault(key, dict(question=question, claims=[], items=[], dependents=[]))
+            if cid not in group["claims"]:
+                group["claims"].append(cid)
+            group["items"].append(dict(claim=cid, kind=kind, question=question, case=decision.get("case", case),
+                                       choices=decision.get("choices", choices),
+                                       review_url=review_url(cid)))
+            for dep in affected.get(cid, []):
+                if dep not in group["dependents"]:
+                    group["dependents"].append(dep)
+    return list(groups.values())
 
 
 def _audit_package(work):
@@ -235,7 +317,7 @@ def get_packet(root, cid):
     from atlas import (
         _is_undistilled, claim_basis, current_statement_audit, evaluate_step_verification,
         extract_proof_metrics, load_bound_tex_sources, local, manuscript_claims,
-        proof_work_profile, read_source, resolve_claim_step_map, supplement_anchor,
+        proof_work_profile, read_source, resolve_claim_step_map, resolve_detached_proof, supplement_anchor,
     )
     project = read(root/"project.json", {})
     read_source(root,project["pdf"])
@@ -275,10 +357,16 @@ def get_packet(root, cid):
     )
     has_supp_entry = basis == "supplied" or bool(step_verif and step_verif.get("supplied_steps", 0) > 0)
     supp_url = f"supplement.md#{supplement_anchor(cid)}" if has_supp_entry else ""
+    detached = resolve_detached_proof(root, note)
     data = packet(root,project,claim,work,audit,comp,history(root,cid),checked,statement_checked,
                   conditional=conditional,assumes=assumes,basis=basis,proof_metrics=metrics,
                   distilled=distilled,undistilled=undistilled,supplement_url=supp_url,
-                  step_verification=step_verif)
+                  step_verification=step_verif, detached_proof=detached)
+    data["paper_source"] = {"file": claim["file"], "line": claim["line"]}
+    data["detached_proof"] = {k: v for k, v in zip(("location", "excerpt"), detached) if v}
+    if data["proof_binding"]:
+        data["proof_declaration"] = audit["declaration"]
+        data["proof_files"] = sorted(name for name in work["checked_inputs"] if name.endswith(".lean"))
     data["page"] = work.get("page") or note.get("page")
     data["sources"] = exact_sources(root,work,audit)
     data["witness"] = witness_source(root,work,audit)
@@ -358,6 +446,10 @@ def save_comparison(root,cid,record):
                 raise ValueError(
                     "needs_author_confirmation requires at least one chosen reading, added hypothesis, or restriction case"
                 )
+        if "proof_alignment" in record:
+            validate_proof_alignment(record["proof_alignment"], data["proof_binding"])
+        if "author_decision" in record:
+            validate_author_decision(record["author_decision"])
         assessments = record["analysis"].get("default_assessments", {})
         expected_ids = {finding["id"] for finding in data["defaults"]}
         if not isinstance(assessments, dict) or set(assessments) != expected_ids:
@@ -381,6 +473,9 @@ def save_comparison(root,cid,record):
         resolves=record.get("resolves",[])
         if not isinstance(resolves,list) or any(i not in ids for i in resolves) or (resolves and not record.get("resolution")):
             raise ValueError("Reference reported feedback IDs and explain the resolution")
+        # Repeating a statement comparison alone need not discard a current proof comparison.
+        if "proof_alignment" not in record and data.get("proof_alignment"):
+            record = dict(record, proof_alignment=data["proof_alignment"])
         comparisons[cid]=record
         atomic(path,(json.dumps(comparisons,ensure_ascii=False,indent=2)+"\n").encode())
 
@@ -416,6 +511,14 @@ def terminal(root,labels,by,ask=input):
                 print(ADVICE[view["result"]], analysis["advice"], sep="\n")
                 if analysis.get("suggested_feedback"):
                     print("Suggested feedback", analysis["suggested_feedback"], sep="\n")
+        if proof := data["proof_alignment"]:
+            print("How the proofs compare", proof["route"], proof["summary"], proof["paper_refs"], proof["lean_refs"], sep="\n")
+            for step in proof["steps"]:
+                print("Paper: " + step["paper"], "Lean: " + step["lean"], step["finding"], sep="\n")
+            if proof["route"] == "unresolved":
+                print(proof["actor"], proof["next"])
+        elif data["proof_binding"]:
+            print("Proof argument comparison pending.")
         for key in ("paper_reading","paper_refs","lean_reading","lean_refs"):
             print(data["view"][key])
         for source in data["sources"]:

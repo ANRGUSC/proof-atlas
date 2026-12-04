@@ -94,6 +94,15 @@ def render(data,secret=None,notice=""):
     if data["author_scope"]:
         body+='<aside id="author-scope"><h2>Author’s scope note</h2>'+para(data["author_scope"])+'</aside>'
     body+=analysis_panel(v,data["feedback_open"])+columns(v)
+    if proof := data.get("proof_alignment"):
+        body += '<section><h2>How the proofs compare</h2>' + para(proof["route"]) + para(proof["summary"])
+        body += para(proof["paper_refs"]) + para(proof["lean_refs"]) + '<ol>'
+        for step in proof["steps"]:
+            body += '<li><b>Paper</b> ' + esc(step["paper"]) + '<br><b>Lean</b> ' + esc(step["lean"])
+            body += '<br>' + esc(step["finding"]) + '</li>'
+        body += '</ol>' + para(proof.get("next")) + '</section>'
+    elif data.get("proof_binding"):
+        body += '<h2>How the proofs compare</h2><p>Proof argument comparison pending.</p>'
     if data["approved"]:
         body+=para(BADGE+" · "+data["events"][-1]["by"])
         if data["approved_before_analysis"]:
@@ -155,13 +164,25 @@ def queue(entries):
         return d["assessment"]
     rows="".join(f'<li><a href="{review_url(d["id"])}">{esc(d["title"])}</a><br>'
                  f'{esc(status_label(d))} · {esc(d["actor"])}: {esc(d["next"])}</li>' for d in entries)
+    from author_review import author_question_groups
+    batch = []
+    for group in author_question_groups(entries):
+        batch.append('<section><h3>' + esc(group["question"]) + '</h3><ul>')
+        for item in group["items"]:
+            batch.append(f'<li><a href="{item["review_url"]}">{esc(item["claim"])}</a> · '
+                         + esc(item["kind"]) + ' · ' + esc(item["case"]) + ' ' + esc(item["choices"]) + '</li>')
+        batch.append('</ul>')
+        if group["dependents"]:
+            batch.append('<p>Affected dependents: ' + ', '.join(esc(c) for c in group["dependents"]) + '</p>')
+        batch.append('</section>')
+    questions = '<h2>Decisions for the author</h2>' + ''.join(batch) if batch else ''
     return document("Author review",'<h1>Author review</h1><p>Compare the paper and the formal statement. Human review is optional.</p>'
                     '<p>Each next action names its owner. An active coding agent handles proof repairs during authorized work. '
-                    'Submitting feedback saves it for that session or the next one. See the <a href="progress.html">dashboard</a> for reported activity.</p><ol>'+rows+'</ol>',"./")
+                    'Submitting feedback saves it for that session or the next one. See the <a href="progress.html">dashboard</a> for reported activity.</p>'+questions+'<ol>'+rows+'</ol>',"./")
 
 
 def serve(root,open_browser=True,port=0):
-    from atlas import atomic, build_local, manuscript_claims
+    from atlas import _collect_claim_states, atomic, build_local, manuscript_claims
     root=root.resolve()
     key=digest(str(root))
     session=Path(tempfile.gettempdir())/("proof-atlas-review-"+key+".json")
@@ -201,7 +222,9 @@ def serve(root,open_browser=True,port=0):
                 try:
                     ids=claims()
                     if path=="/review.html":
-                        return self.reply(queue([get_packet(root,c) for c in ids.values()]))
+                        project = json.loads((root/"project.json").read_bytes())
+                        records = _collect_claim_states(root, project, manuscript_claims(root, project))
+                        return self.reply(queue([r["rd"] for r in records]))
                     if path in ids:
                         notice="Saved locally." if urlsplit(self.path).query=="saved" else ""
                         data=get_packet(root,ids[path])

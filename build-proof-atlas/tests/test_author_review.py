@@ -68,6 +68,86 @@ class StatementApproval(unittest.TestCase):
         record.update(updates)
         review.save_comparison(self.root,"t",record)
 
+    def test_startup_choices_and_legacy_project_resume(self):
+        for answer, depth, timing in (("", "thorough", "batched"), ("2", "thorough", "interactive"),
+                                      ("3", "quick", "batched"), ("4", "quick", "interactive")):
+            with self.subTest(answer=answer), patch("sys.stdin.isatty", return_value=True), \
+                    patch("builtins.input", return_value=answer), patch("sys.stderr", new_callable=io.StringIO):
+                settings = atlas.workflow_settings({}, prompt=True)
+                self.assertEqual(settings, {"lean-proof-generation": depth, "lean-proof-review": timing})
+        with patch("sys.stdin.isatty", return_value=False), patch("builtins.input", side_effect=AssertionError):
+            self.assertEqual(atlas.workflow_settings({}, prompt=True), atlas.workflow_settings({}))
+        self.project["proof_work"].update(profile="quick", paused=True)
+        project_file = self.root / "project.json"
+        project_file.write_text(json.dumps(self.project), encoding="utf-8")
+        command = [sys.executable, atlas.__file__, "configure", str(self.root)]
+        previous = project_file.read_bytes()
+        self.assertEqual(json.loads(subprocess.check_output(command))["lean-proof-generation"], "quick")
+        self.assertEqual(project_file.read_bytes(), previous)
+        for flags, expected in [(("--lean-proof-review", "interactive"), ("quick", "interactive")),
+                                (("--lean-proof-generation", "thorough"), ("thorough", "interactive"))]:
+            settings = json.loads(subprocess.check_output([*command, *flags]))
+            self.assertEqual((settings["lean-proof-generation"], settings["lean-proof-review"]), expected)
+            self.assertEqual(json.loads(project_file.read_bytes())["proof_work"], self.project["proof_work"])
+
+    def test_proof_alignment_reopens_when_only_proof_changes(self):
+        from review_web import render
+        self.compare()
+        review.decide(self.root, "t", self.packet()["token"], "approve", "Author")
+        self.assertEqual([t["claim"] for t in atlas.review_work(self.root)["proof_review_tasks"]], ["t"])
+        finding = dict(binding=self.packet()["proof_binding"], route="different route",
+                       summary="Lean uses a library result.", paper_refs="paper.tex, proof of t",
+                       lean_refs="lean/T.lean, result",
+                       steps=[dict(paper="Induct on n.", lean="Apply Nat.zero_lt_one.", finding="Independent route.")])
+        self.compare(proof_alignment=finding)
+        self.assertTrue(self.packet()["approved"])
+        self.assertFalse(atlas.review_work(self.root)["proof_review_tasks"])
+        self.assertIn(b"Independent route.", render(self.packet()))
+        for change in (dict(binding="stale"), dict(route="unknown"), dict(steps=[]), dict(route="unresolved")):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.compare(proof_alignment=dict(finding, **change))
+        self.compare()
+        self.assertEqual(self.packet()["proof_alignment"], finding)
+        path = self.root / self.lean["path"]
+        path.write_bytes(path.read_bytes().replace(b":= Nat.zero_lt_one", b":= by exact Nat.zero_lt_one"))
+        self.lean["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        self.receipt({"rate": "a" * 64, "Statement": "b" * 64})
+        self.project["work"]["t"]["checked_inputs"][self.lean["path"]] = self.lean["sha256"]
+        (self.root / "project.json").write_text(json.dumps(self.project), encoding="utf-8")
+        current = self.packet()
+        self.assertTrue(current["approved"])
+        self.assertIsNone(current["proof_alignment"])
+        self.assertNotEqual(current["proof_binding"], finding["binding"])
+        with self.assertRaises(ValueError):
+            self.compare(proof_alignment=finding)
+        self.assertIn(b"Proof argument comparison pending", render(current))
+
+    def test_shared_decision_spans_statements_and_proofs(self):
+        from review_web import queue
+        question = dict(key="endpoint", question="Does the endpoint count?", case="At zero.",
+                        choices="Including zero requires a separate base case.")
+        finding = dict(binding=self.packet()["proof_binding"], route="unresolved", actor="Author",
+                       summary="The boundary proof is ambiguous.", next="Clarify zero.",
+                       paper_refs="paper.tex", lean_refs="result", author_decision=question,
+                       steps=[dict(paper="Base case omitted.", lean="Handles zero.", finding="Needs clarification.")])
+        self.compare(proof_alignment=finding)
+        report = atlas.review_work(self.root)
+        self.assertFalse(report["proof_review_tasks"])
+        self.assertEqual(report["author_question_groups"][0]["question"], question["question"])
+        statement = dict(self.packet(), id="s", actor="Author", issue="Boundary?", next="Confirm.",
+                         view={"author_decision": question}, proof_alignment=None)
+        dependent = dict(self.packet(), id="u", proof_alignment=None, needs_author_confirmation_via=[{"id": "s"}])
+        entries = [statement, self.packet(), dependent]
+        groups = review.author_question_groups(entries)
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0]["claims"], ["s", "t"])
+        self.assertEqual(groups[0]["dependents"], ["u"])
+        self.assertEqual([item["kind"] for item in groups[0]["items"]], ["statement", "proof"])
+        self.assertEqual(queue(entries).count(b"Does the endpoint count?"), 1)
+        self.assertIn(question["question"], atlas.generate_handoff(self.root)["markdown"])
+        self.compare(proof_alignment=dict(finding, actor="Proof agent"))
+        self.assertEqual(atlas.review_work(self.root)["proof_review_tasks"][0]["next"], "Clarify zero.")
+
     def test_default_assessments_follow_the_current_scan(self):
         from review_web import render
         self.compare()  # Existing comparison predates the scan.
@@ -582,7 +662,7 @@ class StatementApproval(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             atlas.build(self.root)
         dashboard = (self.root / "dist/progress.html").read_text(encoding="utf-8")
-        self.assertIn("Quick triage profile (hands-off)", dashboard)
+        self.assertIn("Quick triage profile", dashboard)
         explorer_html = (self.root / "dist/proofs/index.html").read_text(encoding="utf-8")
         marker = '<script id="atlas-data" type="application/json">'
         start = explorer_html.index(marker) + len(marker)

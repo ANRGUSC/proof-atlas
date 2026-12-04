@@ -15,7 +15,7 @@ import tarfile
 import tempfile
 from urllib.request import Request, urlopen
 
-from atlas import build, inventory, parse_source_map_specs
+from atlas import add_workflow_options, build, inventory, parse_source_map_specs, workflow_settings
 
 
 ID = r"(?:\d{4}\.\d{4,5}|[a-z][a-z0-9.-]*/\d{7})"
@@ -333,7 +333,7 @@ def save(path, value):
     path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
-def prepare(args, root):
+def prepare(args, root, *, workflow=None):
     match = re.fullmatch(r"(?:https?://arxiv\.org/(?:abs|pdf)/|arXiv:)?(" + ID +
                          r")(v[1-9]\d*)?(?:\.pdf)?/?", args.paper.strip())
     if not match:
@@ -423,6 +423,7 @@ def prepare(args, root):
         project_doc["environment_kinds"] = env_kinds
     if source_mappings:
         project_doc["source_mappings"] = source_mappings
+    project_doc.update(workflow or workflow_settings({}))
     save(root/"project.json", project_doc)
     build(root)
     print(f"{len(notes)}/{len(claims)} unique PDF headings; {len(candidates)} dependency candidates.")
@@ -442,13 +443,15 @@ def main():
                         help="Stable mapping PATH:LINE=CLAIM_ID for an unlabeled theorem environment (repeatable)")
     parser.add_argument("--init-existing", action="store_true",
                         help="Initialize Proof Atlas inside an existing directory (fails if project.json already exists)")
+    add_workflow_options(parser)
     args = parser.parse_args()
     target = args.project.resolve()
     if args.init_existing:
         if (target / "project.json").exists():
             parser.error("project.json already exists; resume existing projects with preview.py")
         target.mkdir(parents=True, exist_ok=True)
-        prepare(args, target)
+        workflow = workflow_settings({}, args.lean_proof_generation, args.lean_proof_review, prompt=True)
+        prepare(args, target, workflow=workflow)
     else:
         if target.exists():
             parser.error("Choose a new directory (or pass --init-existing); resume existing projects with preview.py")
@@ -456,7 +459,8 @@ def main():
         with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
             stage = Path(tmp)/"project"
             stage.mkdir()
-            prepare(args, stage)
+            workflow = workflow_settings({}, args.lean_proof_generation, args.lean_proof_review, prompt=True)
+            prepare(args, stage, workflow=workflow)
             stage.rename(target)
     print(f"Explorer: {target/'dist/proofs/index.html'}\nDashboard: {target/'dist/progress.html'}")
     print("Hosting decision pending. Ask the author where to host this paper's explorer and dashboard.")
