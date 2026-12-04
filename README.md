@@ -35,6 +35,8 @@ Generation controls the depth of the proof and alignment work. Quick generation 
 
 The agent asks once on a new interactive project. A clear request selects the corresponding settings directly. An unattended start uses option 1. On resume, the agent shows the saved choices. You can say “ask me as you go” or “finish the harder proofs” to change either setting independently. [Author guide and CLI settings](build-proof-atlas/references/author-guide.md#workflow-settings)
 
+Thorough generation also creates a source-mapped Lamport proof for each result in scope, including supporting lemmas, and fills missing views when an atlas is resumed. Quick generation skips this writing step and preserves existing proofs. Both review timings follow the selected generation profile.
+
 ### What thorough alignment covers
 
 **Statement alignment** starts before proof search. The agent compares the theorem, lemma or proposition with the proposed Lean declaration, including the definitions behind it. It tests a concrete case the paper permits, traces consequential Lean premises to their sources and checks every promised conclusion. A clear translation error goes back to the proof agent for repair.

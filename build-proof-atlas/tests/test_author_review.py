@@ -90,6 +90,48 @@ class StatementApproval(unittest.TestCase):
             self.assertEqual((settings["lean-proof-generation"], settings["lean-proof-review"]), expected)
             self.assertEqual(json.loads(project_file.read_bytes())["proof_work"], self.project["proof_work"])
 
+    def test_lamport_completion_follows_generation_profile_and_claim_scope(self):
+        tex = (r"\begin{lemma}\label{l}$x=x$.\end{lemma}\begin{proof}By reflexivity.\end{proof}"
+               r"\begin{theorem}\label{t}The bound holds.\end{theorem}"
+               r"\begin{conjecture}\label{c}A stronger bound holds.\end{conjecture}")
+        (self.root / "paper.tex").write_bytes(tex.encode())
+        self.project["tex"][0]["sha256"] = hashlib.sha256(tex.encode()).hexdigest()
+        self.project.update(environments=["lemma", "theorem", "conjecture"], work={}, reader="reader.json")
+        project_file = self.root / "project.json"
+        reader_file = self.root / "reader.json"
+        args = [sys.executable, atlas.__file__, "review-work", str(self.root)]
+
+        def check(expected, *labels):
+            project_file.write_text(json.dumps(self.project), encoding="utf-8")
+            proc = subprocess.run([*args, *labels, "--check"], capture_output=True)
+            self.assertEqual(proc.returncode, int(bool(expected)), proc.stderr)
+            self.assertEqual([task["claim"] for task in json.loads(proc.stdout)["lamport_tasks"]], expected)
+
+        reader_file.write_text('{"claims": {}}', encoding="utf-8")
+        check(["l", "t"])
+        check(["l"], "l")
+        self.project["lean-proof-review"] = "interactive"
+        check(["l", "t"])
+        self.project["lean-proof-generation"] = "quick"
+        check([])
+
+        path = self.root / "lemma.md"
+        path.write_text("  \n", encoding="utf-8")
+        reader_file.write_text(json.dumps({"claims": {"l": {"lamport": path.name}}}), encoding="utf-8")
+        self.project["lean-proof-generation"] = "thorough"
+        self.project["work"]["t"] = {"structured": "NOT SOURCE-MAPPABLE. This edition states t without a proof."}
+        check(["l"])
+        proof = "**⟨1⟩1. Q.E.D.** By reflexivity."
+        path.write_text(proof, encoding="utf-8")
+        check([])
+        for profile in ("thorough", "quick"):
+            self.project["lean-proof-generation"] = profile
+            check([])
+            atlas.build_local(self.root)
+            page = (self.root / "dist/proofs/index.html").read_text(encoding="utf-8")
+            self.assertIn(proof, page)
+            self.assertIn("NOT SOURCE-MAPPABLE", page)
+
     def test_proof_alignment_reopens_when_only_proof_changes(self):
         from review_web import render
         self.compare()
@@ -392,6 +434,9 @@ class StatementApproval(unittest.TestCase):
 
     def test_release_check_requires_committed_comparison_and_current_ci(self):
         self.project["hosting"] = {"lean_ci":"enabled","repository":"https://github.com/example/atlas"}
+        self.project["reader"] = "reader.json"
+        (self.root/"reader.json").write_text('{"claims":{"t":{"lamport":"t.md"}}}', encoding="utf-8")
+        (self.root/"t.md").write_text("By reflexivity.\n", encoding="utf-8")
         (self.root/"project.json").write_text(json.dumps(self.project),encoding="utf8")
         self.compare()
         def git(*args):
@@ -409,6 +454,9 @@ class StatementApproval(unittest.TestCase):
                                  "statement_sha256":self.packet()["view"]["bindings"]["statement"]}}}
         receipt_path.write_text(json.dumps(record))
         self.assertFalse(status()["ci_pending"])
+        self.assertFalse(status()["uncommitted_delivery_files"])
+        (self.root/"t.md").write_text("By the definition of rate at zero.\n", encoding="utf-8")
+        self.assertEqual(status()["uncommitted_delivery_files"], [" M t.md"])
         self.compare(lean_reading="An updated reading that is still only local.")
         self.assertTrue(status()["uncommitted_delivery_files"])
         git("add","comparisons.json")

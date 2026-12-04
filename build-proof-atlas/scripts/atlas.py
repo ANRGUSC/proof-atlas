@@ -2393,7 +2393,7 @@ def review_work(root, labels=(), *, require_ci=False, ci_receipt=None):
     report = {"scope": project.get("proof_work"), "profile": proof_work_profile(project), **workflow_settings(project),
               "lean_ci_level": lean_ci_level(project),
               "agent_tasks": [], "author_questions": [],
-              "proof_review_tasks": [], "conditional_claims": [],
+              "proof_review_tasks": [], "lamport_tasks": [], "conditional_claims": [],
               "uncommitted_delivery_files": [], "ci_pending": [], "witness_search": {}}
     ci = None
     if require_ci:
@@ -2402,13 +2402,12 @@ def review_work(root, labels=(), *, require_ci=False, ci_receipt=None):
         git = ["git","-c","safe.directory="+root.as_posix()]
         sha = subprocess.check_output([*git,"rev-parse","HEAD"],cwd=root,text=True).strip()
         paths = {"project.json","comparisons.json"}
+        if project.get("reader"):
+            paths.add(project["reader"])
         for cid in selected:
             work = project.get("work",{}).get(cid,{})
             if work.get("status")=="closed":
                 paths.update([work["closure"]["audit"],work["run_log"]])
-        changes = subprocess.check_output([*git,"status","--porcelain","--untracked-files=all","--",*sorted(paths)],
-                                          cwd=root,text=True)
-        report["uncommitted_delivery_files"] = changes.splitlines()
         path = Path(ci_receipt or root/"dist/logs/lean-verification.json")
         ci = github_verification(project, path, sha) if path.is_file() else None
         report["commit"] = sha
@@ -2420,12 +2419,24 @@ def review_work(root, labels=(), *, require_ci=False, ci_receipt=None):
     all_records = _collect_claim_states(root, project, claims, ci=ci)
     by_rec = {rec["claim"]["id"]: rec for rec in all_records}
     selected_records = [by_rec[cid] for cid in selected]
+    if require_ci:
+        paths.update(rec["note"]["lamport"] for rec in selected_records if rec["note"].get("lamport"))
+        changes = subprocess.check_output([*git,"status","--porcelain","--untracked-files=all","--",*sorted(paths)],
+                                          cwd=root,text=True)
+        report["uncommitted_delivery_files"] = changes.splitlines()
     for rec in selected_records:
         cid = rec["claim"]["id"]
         work = rec["work"]
         packet = rec["rd"]
         if rec["tier"] != "conjecture":
             report["witness_search"][cid] = rec["witness_plan"]
+            if report["profile"] == "thorough" and not any(
+                (rec["entry"].get(key) or "").strip() for key in ("steps", "structured")
+            ):
+                report["lamport_tasks"].append(dict(
+                    claim=cid,
+                    next="Create the source-mapped Lamport proof or record which source argument is missing.",
+                ))
         if packet.get("conditional"):
             report["conditional_claims"].append(dict(claim=cid, assumes=work.get("assumes") or packet["assumes"]))
         proof_checked = work.get("status") in ("closed", "conditional")
@@ -3322,7 +3333,7 @@ def generate_handoff(root, *, write=False):
                     pass
 
     next_targets = []
-    for task in rw["agent_tasks"] + rw["proof_review_tasks"]:
+    for task in rw["agent_tasks"] + rw["proof_review_tasks"] + rw["lamport_tasks"]:
         next_targets.append(f"{task.get('claim', '?')}: {task.get('next', '')}")
     for cid in order:
         w = work.get(cid, {})
@@ -4082,7 +4093,8 @@ if __name__ == "__main__":
         elif args.operation == "review-work":
             report = review_work(args.project.resolve(),args.claims,require_ci=args.require_ci,ci_receipt=args.ci_receipt)
             print(json.dumps(report,ensure_ascii=False,indent=2))
-            if args.check and (report["agent_tasks"] or report["proof_review_tasks"] or report["uncommitted_delivery_files"] or report["ci_pending"]):
+            if args.check and (report["agent_tasks"] or report["proof_review_tasks"] or report["lamport_tasks"]
+                               or report["uncommitted_delivery_files"] or report["ci_pending"]):
                 sys.exit(1)
         elif args.operation == "approve":
             reviews.terminal(args.project.resolve(), args.claims, args.by or "")
