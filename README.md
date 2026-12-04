@@ -2,6 +2,9 @@
 
 Proof Atlas is a skill for turning a mathematics paper into a website where readers can follow a theorem from its manuscript statement to its Lean proof and inspect the evidence that the proof checked. The explorer and progress dashboard are available from the first build and update as the formalization advances. [Explore a finished atlas](https://anrgusc.github.io/markov-block-hierarchy-proof-atlas/).
 
+- **Companion Auditor:** [**cLEANsheet**](https://anrgusc.github.io/cLEANsheet/) ([GitHub](https://github.com/ANRGUSC/cLEANsheet)) — deterministic, zero-LLM static hygiene & clean-room kernel auditor for Lean 4 repositories.
+- **Related Research:** **Moeller & Krishnamachari (2026)**, [*Lean Adoption in Engineering Research*](https://github.com/ANRGUSC/lean-engineering-study/releases/download/papers-latest/lean-adoption-2026.pdf) ([GitHub & Replication Archive](https://github.com/ANRGUSC/lean-engineering-study)).
+
 [![The Markov paper’s Folio homepage, showing its featured variance-limit theorem, a manuscript figure, and a contents list with GitHub verification badges.](docs/markov-folio.png)](https://anrgusc.github.io/markov-block-hierarchy-proof-atlas/)
 
 ## Start here
@@ -41,6 +44,38 @@ Bhaskar Krishnamachari’s *A Block Hierarchy for Rate-Distortion and Dispersion
 
 The audit checks the declaration’s kernel `.thmInfo` kind, type, and axioms; keeps `Statements/` and `Routine/` isolated from proofs (with optional pure-external `Prelude.lean`); and statically scans audited Lean files before building to reject metaprogramming escape hatches (`unsafe`, `@[implemented_by]`, `@[extern]`, `@[csimp]`, `#eval`, `run_cmd`, custom `elab`/`macro`) and custom notation inside `Statements/` (upstream Mathlib notation still works). GitHub CI (`verify_ci.py`) enforces full parity with these local checks via per-package batched builds (`audit_batch`). Standard checks catch mistakes by an honest agent and block common bypasses, but they are not a substitute for an adversarial verifier. For untrusted proof files or multi-kernel assurance, generate the hash-locked `Challenge.lean`/`Solution.lean` harness with `python <skill>/scripts/atlas.py challenge <project-folder>` and enable `hosting.lean_ci_level: "paranoid"` to replay proofs offline through independent checkers such as the Lean FRO’s [Comparator](https://github.com/leanprover/comparator), `lean4checker`, or Lean ≥ v4.35.0 `lake check --paranoid`.
 
+## Methodology, Companion Tools & Citation
+
+### Origins and design of Proof Atlas
+
+Proof Atlas grew out of our work formalizing results from *A Theory of Information Architecture for Networked Decisions* (TINA) in Lean. For TINA, we built a proof explorer where readers could select a claim, find its argument in the manuscript, follow its dependencies, and inspect the corresponding Lean proof. A separate dashboard tracked open claims and linked completed checks to their verification evidence. Proof Atlas generalized this workflow so that authors could build a similar resource for their own papers, starting from the LaTeX source and PDF. [TINA paper](https://arxiv.org/abs/2609.06351) · [TINA proof explorer](https://anrgusc.github.io/TINA/arxiv-v3/proofs/#/claim/C11) · [Verification dashboard](https://anrgusc.github.io/TINA/arxiv-v3/lean/progress/)
+
+A central design goal is to make a paper’s proofs easier for people to read. Proof Atlas brings together four views of the same claim. **Plain English** gives the main idea. **Paper** preserves the authors’ wording and notation. **Lamport proof** breaks the argument into numbered steps so readers can expand a difficult step and see which earlier results justify it. **Lean** shows the precise formal statement and its proof. A reader can start with the sketch, work through a particular inference, and then inspect exactly what Lean checked, all while keeping the same theorem in view. The hierarchical presentation follows Leslie Lamport’s structured-proof method and draws on Wojciech Aleksander Wołoszyn’s `lamport-proof` toolkit for converting an existing argument into that form. [Lamport’s account of structured proofs](https://www.microsoft.com/en-us/research/publication/write-21st-century-proof/) · [Wołoszyn’s toolkit](https://github.com/WWresearch/lamport-proof) · [Four views of a Markov theorem](https://anrgusc.github.io/markov-block-hierarchy-proof-atlas/proofs/index.html#/claim/thm%3Acommon?view=lamport)
+
+A second pilot, on rate-distortion bounds for binary Markov sources, shaped how Proof Atlas constructs and reviews formal proofs. Across 30 matched comparisons, we measured the time until Lean accepted the complete theorem, including the work of joining separately proved lemmas. These trials informed both Proof Atlas and our standalone `fast-lean-prove` skill. We keep short calculations together, look for closely related checked lemmas, and split a harder proof where an intermediate result can be stated precisely and proved independently. Reviewing the Markov proofs also showed why readers need access to the exact formal statement. In one case, Lean established uniqueness of the optimal reproduction marginal in addition to the paper’s claim about which words have positive probability. Showing the two statements together makes that difference visible. [Markov proof atlas](https://anrgusc.github.io/markov-block-hierarchy-proof-atlas/) · [fast-lean-prove](https://github.com/ANRGUSC/fast-lean-prove)
+
+The reproducibility problems and discrepancies between manuscript claims and formal statements documented in our empirical study of 12,613 engineering arXiv preprints helped shape how Proof Atlas verifies and reports its results. Proof Atlas keeps theorem statements in `Statements/`, separate from their proofs, and scans Lean source for metaprogramming constructs that could compromise a check. It records the evidence in a deterministic verification report (`dist/VERIFICATION.md`). To help assess whether a formalization captures the paper’s mathematics, Proof Atlas flags operations whose default values can change the meaning of a formula and compares the dependencies reported for a claim with those extracted from its kernel-checked proof. A structured review then lets authors and reviewers compare the manuscript’s assumptions and conclusions with the exact statement Lean accepted and record any differences they find. [Empirical study and replication archive](https://github.com/ANRGUSC/lean-engineering-study)
+
+**Companion tool: [cLEANsheet](https://anrgusc.github.io/cLEANsheet/) ([`ANRGUSC/cLEANsheet`](https://github.com/ANRGUSC/cLEANsheet)).** While Proof Atlas focuses on *authoring* statement-locked Lean 4 formalizations, interactive Folio reading, and human paper-to-Lean correspondence review, **cLEANsheet** is our deterministic, zero-LLM companion auditor for independently checking any published Lean 4 GitHub repository (or double-blind `.zip` archive) for soundness hygiene, metaprogramming escape hatches, build reproducibility, proof bloat, and Sigstore-attested offline clean-room kernel builds (`Verified Gold`). For a public GitHub repository, the verification report (`dist/VERIFICATION.md`) links to cLEANsheet with the repository prefilled. When the report includes a CI verification receipt, the link also specifies the verified commit.
+
+### Citation
+
+If you use Proof Atlas, please cite the [Proof Atlas repository](https://github.com/ANRGUSC/proof-atlas). GitHub’s “Cite this repository” option provides the software citation from [CITATION.cff](CITATION.cff).
+
+### Related research
+
+Moeller and Krishnamachari’s 2026 working paper examines Lean adoption in engineering research. [Paper PDF](https://github.com/ANRGUSC/lean-engineering-study/releases/download/papers-latest/lean-adoption-2026.pdf) · [Replication archive](https://github.com/ANRGUSC/lean-engineering-study)
+
+```bibtex
+@misc{moeller2026lean_engineering,
+  author       = {Moeller, Scott and Krishnamachari, Bhaskar},
+  title        = {Lean Adoption in Engineering Research: A Longitudinal Empirical Study of arXiv Preprints and Formal Proof Artifacts},
+  year         = {2026},
+  howpublished = {Working paper},
+  url          = {https://github.com/ANRGUSC/lean-engineering-study/releases/download/papers-latest/lean-adoption-2026.pdf}
+}
+```
+
 ## Credits
 
-Scott Moeller and Bhaskar Krishnamachari created Proof Atlas.
+Scott Moeller (Independent Researcher) and Bhaskar Krishnamachari ([Autonomous Networks Research Group (ANRG)](https://anrg.usc.edu/), Viterbi School of Engineering, University of Southern California) created Proof Atlas.

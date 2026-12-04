@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+title: Proof Atlas
+message: "If you use Proof Atlas, please cite this repository."
+type: software
+authors:
+  - family-names: Moeller
+    given-names: Scott
+    affiliation: "Independent Researcher"
+    region: "Rhode Island"
+    country: "US"
+  - family-names: Krishnamachari
+    given-names: Bhaskar
+    affiliation: "Autonomous Networks Research Group (ANRG), Ming Hsieh Department of Electrical and Computer Engineering, Viterbi School of Engineering, University of Southern California"
+repository-code: "https://github.com/ANRGUSC/proof-atlas"
+url: "https://github.com/ANRGUSC/proof-atlas"
+keywords:
+  - Lean 4
+  - formal verification
+  - proof explorer
+  - autoformalization
+  - Mathlib
+  - theorem proving
