@@ -413,7 +413,9 @@ class Phase5UnitTests(unittest.TestCase):
             self.assertEqual(rw_std["lean_ci_level"], "paranoid")
             self.assertEqual(rw_std["ci_pending"], ["t"])
 
-            # Paranoid CI receipt awards "Multi-kernel / Comparator", displays kernels, and clears ci_pending.
+            # Paranoid CI receipt keeps the standard "Machine verified on GitHub" UI badge,
+            # records kernels/paranoid metadata in the verification record and VERIFICATION.md,
+            # and clears ci_pending.
             paranoid_ci = {
                 "repository": "example/paranoid", "commit": head, "run_id": 11, "attempt": 1,
                 "ci_level": "paranoid",
@@ -430,8 +432,10 @@ class Phase5UnitTests(unittest.TestCase):
             with redirect_stdout(io.StringIO()):
                 atlas.build(root, ci_receipt=p_path, commit=head)
             dash_p = (root / "dist/progress.html").read_text(encoding="utf-8")
-            self.assertIn("Multi-kernel / Comparator", dash_p)
+            self.assertIn("Machine verified on GitHub", dash_p)
+            self.assertNotIn("Multi-kernel / Comparator", dash_p)
             explorer_p = (root / "dist/proofs/index.html").read_text(encoding="utf-8")
+            self.assertIn('"paranoid": true', explorer_p)
             self.assertIn('"kernels_checked": ["lean-kernel", "comparator", "lean4checker", "nanoda"]', explorer_p)
             ver_md = (root / "dist/VERIFICATION.md").read_text(encoding="utf-8")
             self.assertIn("level: `paranoid`", ver_md)
@@ -642,7 +646,9 @@ class Phase5LeanIntegration(unittest.TestCase):
             with redirect_stdout(io.StringIO()):
                 atlas.build(root, ci_receipt=ci_file, commit=head2)
             dash = (root / "dist/progress.html").read_text(encoding="utf-8")
-            self.assertIn("Multi-kernel / Comparator", dash)
+            self.assertIn("Machine verified on GitHub", dash)
+            self.assertNotIn("Multi-kernel / Comparator", dash)
+            self.assertIn("level: `paranoid`", (root / "dist/VERIFICATION.md").read_text(encoding="utf-8"))
             rw = atlas.review_work(root, require_ci=True, ci_receipt=ci_file)
             self.assertEqual(rw["ci_pending"], [])
 

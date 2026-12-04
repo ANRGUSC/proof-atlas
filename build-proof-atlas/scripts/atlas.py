@@ -3730,8 +3730,7 @@ def build(root, *, ci_receipt=None, commit=None, artifact_id=None):
             verification["url"] = p["hosting"]["repository"] + "/actions/workflows/verify-lean.yml"
             ci_ok, paranoid_ok, rec_kernels, rec_ci_level = _ci_claim_status(audit, receipt, ci, cid)
             if ci_ok:
-                remote_label = "Multi-kernel / Comparator" if paranoid_ok else "Machine verified on GitHub"
-                verification.update(remote=remote_label,
+                verification.update(remote="Machine verified on GitHub",
                                     url=f'{p["hosting"]["repository"]}/actions/runs/{ci["run_id"]}/attempts/{ci["attempt"]}',
                                     commit=ci["commit"], evidence="logs/lean-verification.json",
                                     ci_level=rec_ci_level, kernels_checked=rec_kernels)
