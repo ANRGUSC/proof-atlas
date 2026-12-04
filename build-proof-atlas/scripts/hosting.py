@@ -99,7 +99,18 @@ def publish(root, choice):
         mode = command(["gh", "api", endpoint+"/pages", "--jq", ".build_type"], root).stdout.strip()
         if mode != "workflow":
             raise ValueError("Existing Pages site uses a different publishing source; review it before switching")
-        command(["gh", "workflow", "run", "pages.yml", "--repo", repo, "--ref", "main"], root)
+        runs = command(
+            [
+                "gh", "api", f"{endpoint}/actions/workflows/pages.yml/runs?head_sha={commit}&per_page=5",
+                "--jq",
+                '[.workflow_runs[] | select(.status == "queued" or .status == "in_progress" or .conclusion == "success")] | length',
+            ],
+            root,
+            check=False,
+        )
+        already_running = runs.returncode == 0 and runs.stdout.strip().isdigit() and int(runs.stdout.strip()) > 0
+        if not already_running:
+            command(["gh", "workflow", "run", "pages.yml", "--repo", repo, "--ref", "main"], root)
     print(url)
 
 

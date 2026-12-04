@@ -300,6 +300,103 @@ class Phase6UnitTests(unittest.TestCase):
             self.assertEqual(res["kernels_checked"], ["lean-kernel"])
             self.assertEqual(res["checks_enforced"], list(verify_ci.PARITY_CHECKS))
 
+    def test_combined_per_contract_reflection_grouping_and_progress(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            _write_source(root, "lean-toolchain", "leanprover/lean4:v4.33.1\n")
+            _write_source(root, "lakefile.toml", (
+                'name = "GroupedDemo"\n'
+                '[[lean_lib]]\nname = "Statements"\n'
+                '[[lean_lib]]\nname = "Proofs"\n'
+            ))
+            _write_source(root, "lake-manifest.json", '{"packagesDir": ".lake/packages", "packages": []}\n')
+            _write_source(root, "Statements/Main.lean", "def A : Prop := True\ndef B : Prop := True\n")
+            _write_source(root, "Proofs/A.lean", "import Statements.Main\ntheorem mainA : A := trivial\n")
+            _write_source(root, "Proofs/B.lean", "import Statements.Main\ntheorem mainB : B := trivial\n")
+            _write_source(root, "SharedContract.lean", "import Statements.Main\nimport Proofs.A\nimport Proofs.B\n")
+            _write_source(root, "SeparateContract.lean", "import Statements.Main\nimport Proofs.B\n")
+
+            meta = {"lean-toolchain", "lakefile.toml", "lake-manifest.json", "Statements/Main.lean"}
+
+            def fake_module_inputs(lake, pkg_root, env, targets, contract_path):
+                return (meta | {contract_path, "Proofs/A.lean", "Proofs/B.lean"}, ["+Statements.Main"])
+
+            def fake_validate_stmts(lake, pkg_root, env, statements):
+                return {"Statements.Main": "Statements/Main.lean"}
+
+            lean_calls = []
+
+            def fake_sub_run(cmd, *, input=b"", **kwargs):
+                text = input.decode("utf-8")
+                lean_calls.append(text)
+                lines = []
+                # Parse every BEGIN marker and emit matching synthetic reflection output.
+                import re
+                decls = re.findall(r"#print axioms (\S+)", text)
+                exps = re.findall(r"example : (\S+) := (\S+)", text)
+                for idx, (exp, decl) in enumerate(exps):
+                    lines.extend([
+                        f"PROOF-ATLAS-BATCH-BEGIN {idx} main",
+                        f"'{decl}' does not depend on any axioms",
+                        "PROOF-ATLAS-DECL-KIND theorem",
+                        f"PROOF-ATLAS-BATCH-END {idx} main",
+                        f"PROOF-ATLAS-BATCH-BEGIN {idx} stmts",
+                        f"PROOF-ATLAS-MODULE {exp} (some Statements.Main)",
+                        f"PROOF-ATLAS-BATCH-END {idx} stmts",
+                        f"PROOF-ATLAS-BATCH-BEGIN {idx} statement",
+                        "PROOF-ATLAS-CONSTANT " + json.dumps({
+                            "name": exp, "module": "Statements.Main", "lines": [1, 1],
+                            "canonical": exp, "defaults": [], "noncomputable": False, "pp_no_notation": exp,
+                        }),
+                        f"PROOF-ATLAS-BATCH-END {idx} statement",
+                        f"PROOF-ATLAS-BATCH-BEGIN {idx} closure",
+                        "PROOF-ATLAS-CLOSURE " + json.dumps({
+                            "name": decl, "kind": "theorem", "module": "Proofs.A", "is_prop": True,
+                        }),
+                        f"PROOF-ATLAS-BATCH-END {idx} closure",
+                    ])
+                return subprocess.CompletedProcess(cmd, 0, ("\n".join(lines) + "\n").encode("utf-8"), b"")
+
+            # 1. Two claims sharing ONE contract -> 1 combined Lean reflection subprocess + stderr heartbeats.
+            shared_specs = [
+                SimpleNamespace(package=root, contract="SharedContract.lean", expected="A", declaration="mainA",
+                                target=["Proofs.A"], statements=["Statements"]),
+                SimpleNamespace(package=root, contract="SharedContract.lean", expected="B", declaration="mainB",
+                                target=["Proofs.B"], statements=["Statements"]),
+            ]
+            err_buf = io.StringIO()
+            with patch.object(audit_lean, "select_lake", return_value=["lake"]), \
+                 patch.object(audit_lean, "module_inputs", side_effect=fake_module_inputs), \
+                 patch.object(audit_lean, "check_routine", return_value=[]), \
+                 patch.object(audit_lean, "_validate_statement_imports", side_effect=fake_validate_stmts), \
+                 patch.object(audit_lean, "run"), \
+                 patch.object(audit_lean.subprocess, "run", side_effect=fake_sub_run), \
+                 patch.object(sys, "stderr", err_buf):
+                r_shared = audit_lean.audit_batch(root, shared_specs)
+            self.assertEqual(len(r_shared), 2)
+            self.assertEqual(len(lean_calls), 1)
+            self.assertIn("[1/2] Auditing A (SharedContract.lean)", err_buf.getvalue())
+            self.assertIn("[2/2] Auditing B (SharedContract.lean)", err_buf.getvalue())
+
+            # 2. Two claims on TWO different contracts -> 2 separate subprocesses (per-contract isolation).
+            lean_calls.clear()
+            split_specs = [
+                SimpleNamespace(package=root, contract="SharedContract.lean", expected="A", declaration="mainA",
+                                target=["Proofs.A"], statements=["Statements"]),
+                SimpleNamespace(package=root, contract="SeparateContract.lean", expected="B", declaration="mainB",
+                                target=["Proofs.B"], statements=["Statements"]),
+            ]
+            with patch.object(audit_lean, "select_lake", return_value=["lake"]), \
+                 patch.object(audit_lean, "module_inputs", side_effect=fake_module_inputs), \
+                 patch.object(audit_lean, "check_routine", return_value=[]), \
+                 patch.object(audit_lean, "_validate_statement_imports", side_effect=fake_validate_stmts), \
+                 patch.object(audit_lean, "run"), \
+                 patch.object(audit_lean.subprocess, "run", side_effect=fake_sub_run), \
+                 patch.object(sys, "stderr", io.StringIO()):
+                r_split = audit_lean.audit_batch(root, split_specs)
+            self.assertEqual(len(r_split), 2)
+            self.assertEqual(len(lean_calls), 2)
+
 
 @unittest.skipUnless(os.environ.get("ELAN_TOOLCHAIN"), "requires an installed pinned Lean toolchain")
 class Phase6LeanIntegration(unittest.TestCase):

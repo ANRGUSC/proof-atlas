@@ -295,15 +295,8 @@ def check_routine(lake, root, env, routine_paths=(), checked_files=()):
     return sorted(modules)
 
 
-def check_statements(lake, root, env, contract, expected, statements, assumes=()):
-    """Keep the expected proposition and its definitions apart from the proofs.
-
-    `statements` lists directories or files of the package holding the paper's
-    statements and definitions. Each of those modules may import only statement
-    modules, a pure-external Prelude.lean, and external libraries, and the expected
-    proposition (plus any --assumes propositions) must be defined in one of them.
-    Lean resolves every constant from imports, so nothing the statement mentions
-    can then come from a proof module or from the contract file."""
+def _validate_statement_imports(lake, root, env, statements):
+    """Verify every file in `statements` imports only statement modules, a pure Prelude.lean, or externals."""
     files = statement_paths(root, statements)
     if not files:
         raise ValueError("No Lean files in the statement paths: " + ", ".join(statements))
@@ -327,17 +320,19 @@ def check_statements(lake, root, env, contract, expected, statements, assumes=()
                         continue
                 raise ValueError(f"Statement module {path} imports {name} ({source}), which is not a statement "
                                  f"module. Move the definitions it needs into {', '.join(statements)}")
-    to_check = [expected, *assumes]
-    query = ("import Lean\n" + (root/contract).read_text(encoding="utf-8-sig") + "\n" +
-             "#eval show Lean.CoreM Unit from do\n  let env ← Lean.getEnv\n" +
-             f"  for nameStr in ({json.dumps(to_check)} : List String) do\n" +
-             "    let n := nameStr.toName\n" +
-             "    IO.println s!\"PROOF-ATLAS-MODULE {nameStr} {(env.getModuleIdxFor? n).map (env.allImportedModuleNames[·]!)}\"\n")
-    result = subprocess.run([*lake, "env", "lean", "--stdin"], input=query.encode(), cwd=root, env=env,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    output = result.stdout.decode("utf-8-sig", errors="replace")
+    return modules
+
+
+def _statement_module_query(to_check):
+    return ("#eval show Lean.CoreM Unit from do\n  let env ← Lean.getEnv\n" +
+            f"  for nameStr in ({json.dumps(to_check)} : List String) do\n" +
+            "    let n := nameStr.toName\n" +
+            "    IO.println s!\"PROOF-ATLAS-MODULE {nameStr} {(env.getModuleIdxFor? n).map (env.allImportedModuleNames[·]!)}\"\n")
+
+
+def _parse_statement_modules_output(output, root, contract, to_check, modules, statements, *, failed=False):
     found = re.findall(r"^PROOF-ATLAS-MODULE (\S+) (none|\(some (\S+)\))\r?$", output, re.M)
-    if result.returncode or len(found) != len(to_check):
+    if failed or len(found) != len(to_check):
         raise ValueError("Could not locate the expected proposition:\n" + output)
     by_name = {prop: mod for prop, _, mod in found}
     for idx, prop in enumerate(to_check):
@@ -352,6 +347,27 @@ def check_statements(lake, root, env, contract, expected, statements, assumes=()
             raise ValueError(f"The {role} proposition {prop} is defined in {where}, which is not a statement module. "
                              f"Define it in {', '.join(statements)}")
     return sorted(modules)
+
+
+def check_statements(lake, root, env, contract, expected, statements, assumes=()):
+    """Keep the expected proposition and its definitions apart from the proofs.
+
+    `statements` lists directories or files of the package holding the paper's
+    statements and definitions. Each of those modules may import only statement
+    modules, a pure-external Prelude.lean, and external libraries, and the expected
+    proposition (plus any --assumes propositions) must be defined in one of them.
+    Lean resolves every constant from imports, so nothing the statement mentions
+    can then come from a proof module or from the contract file."""
+    modules = _validate_statement_imports(lake, root, env, statements)
+    to_check = [expected, *assumes]
+    query = ("import Lean\n" + (root/contract).read_text(encoding="utf-8-sig") + "\n" +
+             _statement_module_query(to_check))
+    result = subprocess.run([*lake, "env", "lean", "--stdin"], input=query.encode(), cwd=root, env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    output = result.stdout.decode("utf-8-sig", errors="replace")
+    return _parse_statement_modules_output(
+        output, root, contract, to_check, modules, statements, failed=bool(result.returncode),
+    )
 
 
 def module_inputs(lake, root, env, targets, contract):
@@ -590,21 +606,10 @@ def _local_lean_modules(root):
     return modules
 
 
-def statement_record(lake, root, env, contract, expected, *, local_modules=None):
-    """Hash the expected proposition and every definition of this package it unfolds to.
-
-    Also returns the default-value uses in those definitions and statements. They are
-    outside the digest: they follow from the hashed constants."""
-    modules = _local_lean_modules(root) if local_modules is None else local_modules
-    program = ("import Lean\n" + (root/contract).read_text(encoding="utf-8-sig") + "\n" +
-               STATEMENT_QUERY.replace("__LOCAL__", json.dumps(sorted(modules))).replace("__ROOT__", json.dumps(expected))
-               .replace("__DEFAULTS__", json.dumps(sorted(DEFAULT_VALUES))))
-    result = subprocess.run([*lake, "env", "lean", "--stdin"], input=program.encode(),
-                            cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    output = result.stdout.decode("utf-8-sig", errors="replace")
+def _parse_statement_record_output(output, contract, expected, modules, *, failed=False):
     rows = [json.loads(line.split(" ", 1)[1]) for line in output.splitlines()
             if line.startswith("PROOF-ATLAS-CONSTANT ")]
-    if result.returncode or not rows or rows[0]["name"] != expected:
+    if failed or not rows or rows[0]["name"] != expected:
         raise ValueError("Could not list the definitions behind the expected statement:\n" + output)
     constants = sorted((dict(name=row["name"], file=modules.get(row["module"], contract), lines=row["lines"],
                              sha256=hashlib.sha256(row["canonical"].encode()).hexdigest(),
@@ -617,6 +622,21 @@ def statement_record(lake, root, env, contract, expected, *, local_modules=None)
                      construct=construct, **({"type": ty} if ty else {}))
                 for (name, construct, ty), row in sorted(found.items(), key=lambda item: item[0])]
     return dict(expected=expected, sha256=digest, constants=constants), defaults
+
+
+def statement_record(lake, root, env, contract, expected, *, local_modules=None):
+    """Hash the expected proposition and every definition of this package it unfolds to.
+
+    Also returns the default-value uses in those definitions and statements. They are
+    outside the digest: they follow from the hashed constants."""
+    modules = _local_lean_modules(root) if local_modules is None else local_modules
+    program = ("import Lean\n" + (root/contract).read_text(encoding="utf-8-sig") + "\n" +
+               STATEMENT_QUERY.replace("__LOCAL__", json.dumps(sorted(modules))).replace("__ROOT__", json.dumps(expected))
+               .replace("__DEFAULTS__", json.dumps(sorted(DEFAULT_VALUES))))
+    result = subprocess.run([*lake, "env", "lean", "--stdin"], input=program.encode(),
+                            cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    output = result.stdout.decode("utf-8-sig", errors="replace")
+    return _parse_statement_record_output(output, contract, expected, modules, failed=bool(result.returncode))
 
 
 # Derives from the expected proposition what an example must show: that its hypotheses can
@@ -1379,18 +1399,10 @@ def print_witness_type(package, contract, expected, *, targets=(), lake=None, en
     return expected_witness_proposition(lake, root, run_env, contract_rel, expected)
 
 
-def hypotheses_record(lake, root, env, contract, expected, witness, *, local_modules=None):
-    """Check that `witness` proves the hypotheses of `expected` can all hold, using standard axioms."""
-    modules = _local_lean_modules(root) if local_modules is None else local_modules
-    program = ("import Lean\n" + (root/contract).read_text(encoding="utf-8-sig") + "\n" +
-               HYPOTHESES_QUERY.replace("__EXPECTED__", json.dumps(expected)).replace("__WITNESS__", json.dumps(witness)) +
-               f"#print axioms {witness}\n")
-    result = subprocess.run([*lake, "env", "lean", "--stdin"], input=program.encode(),
-                            cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    output = result.stdout.decode("utf-8-sig", errors="replace")
+def _parse_hypotheses_output(output, contract, expected, witness, modules, *, failed=False):
     rows = [json.loads(line.split(" ", 1)[1]) for line in output.splitlines()
             if line.startswith("PROOF-ATLAS-HYPOTHESES ")]
-    if result.returncode or len(rows) != 1:
+    if failed or len(rows) != 1:
         raise ValueError("Could not check the hypotheses example:\n" + output)
     if not rows[0]["matches"]:
         raise ValueError(f"The example {witness} proves\n  {rows[0]['proved']}\nbut the hypotheses of {expected} "
@@ -1402,6 +1414,18 @@ def hypotheses_record(lake, root, env, contract, expected, witness, *, local_mod
         record["file"] = witness_file
         record["lines"] = rows[0]["lines"]
     return record
+
+
+def hypotheses_record(lake, root, env, contract, expected, witness, *, local_modules=None):
+    """Check that `witness` proves the hypotheses of `expected` can all hold, using standard axioms."""
+    modules = _local_lean_modules(root) if local_modules is None else local_modules
+    program = ("import Lean\n" + (root/contract).read_text(encoding="utf-8-sig") + "\n" +
+               HYPOTHESES_QUERY.replace("__EXPECTED__", json.dumps(expected)).replace("__WITNESS__", json.dumps(witness)) +
+               f"#print axioms {witness}\n")
+    result = subprocess.run([*lake, "env", "lean", "--stdin"], input=program.encode(),
+                            cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    output = result.stdout.decode("utf-8-sig", errors="replace")
+    return _parse_hypotheses_output(output, contract, expected, witness, modules, failed=bool(result.returncode))
 
 
 def inputs(root):
@@ -1498,6 +1522,285 @@ def _build_union_targets(prepared):
                 contract_seen.add(target)
                 contract_union.append(target)
     return [*explicit_union, *contract_union]
+
+
+_REAL_REFLECTION_FNS = (
+    check_statements,
+    statement_record,
+    proof_closure_record,
+    hypotheses_record,
+    step_audit_record,
+)
+
+_BATCH_BEGIN_RE = re.compile(r"^PROOF-ATLAS-BATCH-BEGIN (\d+) ([a-z_]+)\r?$")
+_BATCH_END_RE = re.compile(r"^PROOF-ATLAS-BATCH-END (\d+) ([a-z_]+)\r?$")
+
+
+def _parse_batch_sections(output):
+    """Split combined per-contract Lean output into (preamble, {(idx, tag): text})."""
+    preamble = []
+    sections = {}
+    current_key = None
+    buf = []
+    for line in output.splitlines():
+        m_begin = _BATCH_BEGIN_RE.match(line)
+        if m_begin:
+            current_key = (int(m_begin.group(1)), m_begin.group(2))
+            buf = []
+            continue
+        m_end = _BATCH_END_RE.match(line)
+        if m_end:
+            end_key = (int(m_end.group(1)), m_end.group(2))
+            if current_key == end_key:
+                sections[current_key] = "\n".join(buf)
+                current_key = None
+                buf = []
+                continue
+        if current_key is None:
+            preamble.append(line)
+        else:
+            buf.append(line)
+    if current_key is not None:
+        sections[current_key] = "\n".join(buf)
+    return "\n".join(preamble), sections
+
+
+def _run_contract_reflection_batch(lake, root, run_env, contract_path, group_entries,
+                                   local_modules, total_claims, stmt_import_cache):
+    """Run all reflection checks for claims sharing one `contract_path` in a single Lean invocation."""
+    contract_file = root / contract_path
+    local_sorted = sorted(local_modules)
+    local_json = json.dumps(local_sorted)
+    defaults_json = json.dumps(sorted(DEFAULT_VALUES))
+
+    # Validate static statement module imports up front (cached per statements tuple).
+    per_item_stmt_mods = {}
+    for global_idx, item in group_entries:
+        statements = item["statements"]
+        if statements:
+            skey = tuple(statements)
+            if skey not in stmt_import_cache:
+                stmt_import_cache[skey] = _validate_statement_imports(lake, root, run_env, statements)
+            per_item_stmt_mods[global_idx] = stmt_import_cache[skey]
+        else:
+            per_item_stmt_mods[global_idx] = None
+
+    # Build one combined Lean script importing `Lean` + this contract once.
+    parts = ["import Lean\n", contract_file.read_text(encoding="utf-8-sig"), "\n"]
+    for local_idx, (global_idx, item) in enumerate(group_entries):
+        expected = item["expected"]
+        declaration = item["declaration"]
+        statement_only = item["statement_only"]
+        witness = item["witness"]
+        statements = item["statements"]
+        assumes = item["assumes"]
+        scoped = item["scoped"]
+        stmt_mod_map = per_item_stmt_mods[global_idx]
+        stmt_mod_names = sorted(stmt_mod_map) if stmt_mod_map is not None else []
+
+        # 1. Main check (`example`, `#print axioms`, `DECL_KIND_QUERY` or `EXPECTED_WITNESS_QUERY`).
+        parts.append(f'#eval IO.println "PROOF-ATLAS-BATCH-BEGIN {local_idx} main"\n')
+        if statement_only:
+            parts.append(f"example : Prop := {expected}\n#print axioms {expected}\n")
+            parts.append(f"namespace _ProofAtlasBatch_{local_idx}_main\n")
+            parts.append(EXPECTED_WITNESS_QUERY.replace("__EXPECTED__", json.dumps(expected)))
+            parts.append(f"\nend _ProofAtlasBatch_{local_idx}_main\n")
+        else:
+            claim_type = expected_claim_type(expected, assumes)
+            parts.append(f"example : {claim_type} := {declaration}\n#print axioms {declaration}\n")
+            parts.append(f"namespace _ProofAtlasBatch_{local_idx}_main\n")
+            parts.append(DECL_KIND_QUERY.replace("__DECL__", json.dumps(declaration)))
+            parts.append(f"\nend _ProofAtlasBatch_{local_idx}_main\n")
+        parts.append(f'#eval IO.println "PROOF-ATLAS-BATCH-END {local_idx} main"\n')
+
+        # 2. Witness check.
+        if witness:
+            parts.append(f'#eval IO.println "PROOF-ATLAS-BATCH-BEGIN {local_idx} witness"\n')
+            parts.append(f"namespace _ProofAtlasBatch_{local_idx}_witness\n")
+            parts.append(
+                HYPOTHESES_QUERY
+                .replace("__EXPECTED__", json.dumps(expected))
+                .replace("__WITNESS__", json.dumps(witness))
+            )
+            parts.append(f"\nend _ProofAtlasBatch_{local_idx}_witness\n")
+            parts.append(f"#print axioms {witness}\n")
+            parts.append(f'#eval IO.println "PROOF-ATLAS-BATCH-END {local_idx} witness"\n')
+
+        # 3. Statement module containment check.
+        if statements:
+            parts.append(f'#eval IO.println "PROOF-ATLAS-BATCH-BEGIN {local_idx} stmts"\n')
+            parts.append(_statement_module_query([expected, *assumes]))
+            parts.append(f'#eval IO.println "PROOF-ATLAS-BATCH-END {local_idx} stmts"\n')
+
+        # 4. Statement fingerprint & default-value scan.
+        if scoped or statements:
+            parts.append(f'#eval IO.println "PROOF-ATLAS-BATCH-BEGIN {local_idx} statement"\n')
+            parts.append(f"namespace _ProofAtlasBatch_{local_idx}_statement\n")
+            parts.append(
+                STATEMENT_QUERY
+                .replace("__LOCAL__", local_json)
+                .replace("__ROOT__", json.dumps(expected))
+                .replace("__DEFAULTS__", defaults_json)
+            )
+            parts.append(f"\nend _ProofAtlasBatch_{local_idx}_statement\n")
+            parts.append(f'#eval IO.println "PROOF-ATLAS-BATCH-END {local_idx} statement"\n')
+
+        # 5. Transitive local proof closure.
+        if not statement_only and (scoped or statements):
+            parts.append(f'#eval IO.println "PROOF-ATLAS-BATCH-BEGIN {local_idx} closure"\n')
+            parts.append(f"namespace _ProofAtlasBatch_{local_idx}_closure\n")
+            parts.append(
+                PROOF_CLOSURE_QUERY
+                .replace("__LOCAL__", local_json)
+                .replace("__DECL__", json.dumps(declaration))
+            )
+            parts.append(f"\nend _ProofAtlasBatch_{local_idx}_closure\n")
+            parts.append(f'#eval IO.println "PROOF-ATLAS-BATCH-END {local_idx} closure"\n')
+
+        # 6. Opt-in 1:1 compiled-Expr step audit.
+        if not statement_only and item["step_map"] is not None:
+            norm_sm = item["step_map"]
+            main_decl = norm_sm["main_declaration"] or declaration
+            step_lemmas = [s["lemma"] for s in norm_sm["steps"]]
+            parts.append(f'#eval IO.println "PROOF-ATLAS-BATCH-BEGIN {local_idx} step_audit"\n')
+            parts.append(f"namespace _ProofAtlasBatch_{local_idx}_step\n")
+            parts.append(
+                STEP_AUDIT_QUERY
+                .replace("__LOCAL__", local_json)
+                .replace("__STMT_MODS__", json.dumps(stmt_mod_names))
+                .replace("__STEP_LEMMAS__", json.dumps(step_lemmas))
+                .replace("__FORBIDDEN_MAINS__", json.dumps(list(norm_sm.get("forbidden_mains") or [])))
+                .replace("__DECL__", json.dumps(declaration))
+                .replace("__MAIN_DECL__", json.dumps(main_decl))
+                .replace("__EXPECTED__", json.dumps(expected))
+            )
+            parts.append(f"\nend _ProofAtlasBatch_{local_idx}_step\n")
+            parts.append(f'#eval IO.println "PROOF-ATLAS-BATCH-END {local_idx} step_audit"\n')
+
+    for global_idx, item in group_entries:
+        print(
+            f"[{global_idx + 1}/{total_claims}] Auditing {item['expected']} ({contract_path}) ...",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    program = "".join(parts)
+    result = subprocess.run([*lake, "env", "lean", "--stdin"], input=program.encode(),
+                            cwd=root, env=run_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    output = result.stdout.decode("utf-8-sig", errors="replace")
+    preamble, sections = _parse_batch_sections(output)
+
+    all_stmt_only = all(item["statement_only"] for _, item in group_entries)
+    if re.search(r"\b(?:error|warning):", preamble, re.I):
+        kind_label = "statement" if all_stmt_only else "contract"
+        raise ValueError(f"Lean {kind_label} check did not pass cleanly:\n" + output)
+
+    results = {}
+    for local_idx, (global_idx, item) in enumerate(group_entries):
+        expected = item["expected"]
+        declaration = item["declaration"]
+        statement_only = item["statement_only"]
+        witness = item["witness"]
+        statements = item["statements"]
+        assumes = item["assumes"]
+        scoped = item["scoped"]
+        initial = item["initial"]
+        stmt_mod_map = per_item_stmt_mods[global_idx]
+
+        main_out = sections.get((local_idx, "main"))
+        if main_out is None:
+            kind_label = "statement" if statement_only else "contract"
+            raise ValueError(f"Lean {kind_label} check did not pass cleanly:\n" + output)
+        if re.search(r"\b(?:error|warning):", main_out, re.I):
+            kind_label = "statement" if statement_only else "contract"
+            raise ValueError(f"Lean {kind_label} check did not pass cleanly:\n" + main_out)
+
+        theorem_info = False
+        expected_witness_prop = None
+        if statement_only:
+            axioms = axiom_report(main_out, expected)
+            ew_rows = [json.loads(line.split(" ", 1)[1]) for line in main_out.splitlines()
+                       if line.startswith("PROOF-ATLAS-EXPECTED-WITNESS ")]
+            if ew_rows:
+                expected_witness_prop = ew_rows[-1]["needed"]
+        else:
+            axioms = axiom_report(main_out, declaration)
+            theorem_info = theorem_info_report(main_out, declaration)
+
+        if witness:
+            wit_out = sections.get((local_idx, "witness"), "")
+            hypotheses = _parse_hypotheses_output(
+                wit_out, contract_path, expected, witness, local_modules,
+                failed=bool(re.search(r"\berror:", wit_out, re.I)),
+            )
+        else:
+            hypotheses = None
+            print("Warning: no --witness was given, so nothing shows that the hypotheses of the expected "
+                  "proposition can hold. See 'Show the hypotheses can hold' in SKILL.md.", file=sys.stderr)
+
+        stmt_modules = []
+        if statements:
+            stmts_out = sections.get((local_idx, "stmts"), "")
+            stmt_modules = _parse_statement_modules_output(
+                stmts_out, root, contract_path, [expected, *assumes], stmt_mod_map, statements,
+                failed=bool(re.search(r"\berror:", stmts_out, re.I)),
+            )
+        else:
+            print("Warning: no --statements path was given, so nothing checks that the expected proposition "
+                  "and its definitions are independent of the proof modules. Older atlases keep working; "
+                  "see 'Separate statements from proofs' in SKILL.md to migrate.", file=sys.stderr)
+
+        if scoped or statements:
+            stmt_out = sections.get((local_idx, "statement"), "")
+            statement, defaults = _parse_statement_record_output(
+                stmt_out, contract_path, expected, local_modules,
+                failed=bool(re.search(r"\berror:", stmt_out, re.I)),
+            )
+        else:
+            statement, defaults = None, None
+
+        if not statement_only and (scoped or statements):
+            clos_out = sections.get((local_idx, "closure"), "")
+            if re.search(r"\berror:", clos_out, re.I):
+                raise ValueError(f"Could not inspect transitive local constant closure for {declaration}:\n" + clos_out)
+            proof_closure = parse_proof_closure(clos_out, declaration, expected, statement_modules=stmt_modules)
+        else:
+            proof_closure = None
+
+        if not statement_only and item["step_map"] is not None:
+            step_out = sections.get((local_idx, "step_audit"), "")
+            if re.search(r"\berror:", step_out, re.I):
+                raise ValueError(f"Compiled-Expr step audit failed for {declaration}:\n" + step_out)
+            step_audit = parse_step_audit(step_out, item["step_map"], declaration, local_modules=local_modules)
+        else:
+            step_audit = None
+
+        reachable_mods = proof_closure.pop("_reachable_modules", None) if proof_closure else None
+        if reachable_mods:
+            reachable_paths = [p for p in ("/".join(m.split(".")) + ".lean" for m in reachable_mods)
+                               if p in initial]
+            checked_lean_loc = count_lean_loc(root, reachable_paths or [p for p in initial if p.endswith(".lean")])
+        else:
+            checked_lean_loc = count_lean_loc(root, [p for p in initial if p.endswith(".lean")])
+
+        results[global_idx] = dict(
+            axioms=axioms,
+            theorem_info=theorem_info,
+            output=main_out,
+            expected_witness_proposition=expected_witness_prop,
+            hypotheses=hypotheses,
+            statement=statement,
+            defaults=defaults,
+            proof_closure=proof_closure,
+            step_audit=step_audit,
+            checked_lean_loc=checked_lean_loc,
+        )
+
+    if result.returncode:
+        kind_label = "statement" if all_stmt_only else "contract"
+        raise ValueError(f"Lean {kind_label} check did not pass cleanly:\n" + output)
+
+    return results
 
 
 def audit_batch(package, specs, *, lake=None, env=None):
@@ -1613,94 +1916,124 @@ def audit_batch(package, specs, *, lake=None, env=None):
     # 3. Per-claim Lean verification against the freshly built `.olean`s.
     local_modules = _local_lean_modules(root)
     checked_items = []
-    for item in prepared:
-        contract = item["contract"]
-        contract_path = item["contract_path"]
-        expected = item["expected"]
-        declaration = item["declaration"]
-        statement_only = item["statement_only"]
-        witness = item["witness"]
-        statements = item["statements"]
-        assumes = item["assumes"]
-        scoped = item["scoped"]
-        initial = item["initial"]
+    use_combined = (
+        check_statements,
+        statement_record,
+        proof_closure_record,
+        hypotheses_record,
+        step_audit_record,
+    ) == _REAL_REFLECTION_FNS
+    if use_combined:
+        groups = {}
+        for global_idx, item in enumerate(prepared):
+            groups.setdefault(item["contract_path"], []).append((global_idx, item))
+        stmt_import_cache = {}
+        by_index = {}
+        total_claims = len(prepared)
+        for contract_path, group_entries in groups.items():
+            by_index.update(
+                _run_contract_reflection_batch(
+                    lake, root, run_env, contract_path, group_entries,
+                    local_modules, total_claims, stmt_import_cache,
+                )
+            )
+        for global_idx, item in enumerate(prepared):
+            checked_items.append((item, by_index[global_idx]))
+    else:
+        total_claims = len(prepared)
+        for global_idx, item in enumerate(prepared):
+            contract = item["contract"]
+            contract_path = item["contract_path"]
+            expected = item["expected"]
+            declaration = item["declaration"]
+            statement_only = item["statement_only"]
+            witness = item["witness"]
+            statements = item["statements"]
+            assumes = item["assumes"]
+            scoped = item["scoped"]
+            initial = item["initial"]
+            print(
+                f"[{global_idx + 1}/{total_claims}] Auditing {expected} ({contract_path}) ...",
+                file=sys.stderr,
+                flush=True,
+            )
 
-        theorem_info = False
-        expected_witness_prop = None
-        if statement_only:
-            program = ("import Lean\n" + contract.read_text(encoding="utf-8-sig") + "\n" +
-                       f"example : Prop := {expected}\n#print axioms {expected}\n" +
-                       EXPECTED_WITNESS_QUERY.replace("__EXPECTED__", json.dumps(expected)))
-            result = subprocess.run([*lake, "env", "lean", "--stdin"], input=program.encode(),
-                                    cwd=root, env=run_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            output = result.stdout.decode("utf-8-sig", errors="replace")
-            if result.returncode or re.search(r"\bwarning:", output, re.I):
-                raise ValueError("Lean statement check did not pass cleanly:\n" + output)
-            axioms = axiom_report(output, expected)
-            ew_rows = [json.loads(line.split(" ", 1)[1]) for line in output.splitlines()
-                       if line.startswith("PROOF-ATLAS-EXPECTED-WITNESS ")]
-            if ew_rows:
-                expected_witness_prop = ew_rows[-1]["needed"]
-        else:
-            claim_type = expected_claim_type(expected, assumes)
-            program = ("import Lean\n" + contract.read_text(encoding="utf-8-sig") + "\n" +
-                       f"example : {claim_type} := {declaration}\n#print axioms {declaration}\n" +
-                       DECL_KIND_QUERY.replace("__DECL__", json.dumps(declaration)))
-            result = subprocess.run([*lake, "env", "lean", "--stdin"], input=program.encode(),
-                                    cwd=root, env=run_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            output = result.stdout.decode("utf-8-sig", errors="replace")
-            if result.returncode or re.search(r"\bwarning:", output, re.I):
-                raise ValueError("Lean contract check did not pass cleanly:\n" + output)
-            axioms = axiom_report(output, declaration)
-            theorem_info = theorem_info_report(output, declaration)
+            theorem_info = False
+            expected_witness_prop = None
+            if statement_only:
+                program = ("import Lean\n" + contract.read_text(encoding="utf-8-sig") + "\n" +
+                           f"example : Prop := {expected}\n#print axioms {expected}\n" +
+                           EXPECTED_WITNESS_QUERY.replace("__EXPECTED__", json.dumps(expected)))
+                result = subprocess.run([*lake, "env", "lean", "--stdin"], input=program.encode(),
+                                        cwd=root, env=run_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                output = result.stdout.decode("utf-8-sig", errors="replace")
+                if result.returncode or re.search(r"\bwarning:", output, re.I):
+                    raise ValueError("Lean statement check did not pass cleanly:\n" + output)
+                axioms = axiom_report(output, expected)
+                ew_rows = [json.loads(line.split(" ", 1)[1]) for line in output.splitlines()
+                           if line.startswith("PROOF-ATLAS-EXPECTED-WITNESS ")]
+                if ew_rows:
+                    expected_witness_prop = ew_rows[-1]["needed"]
+            else:
+                claim_type = expected_claim_type(expected, assumes)
+                program = ("import Lean\n" + contract.read_text(encoding="utf-8-sig") + "\n" +
+                           f"example : {claim_type} := {declaration}\n#print axioms {declaration}\n" +
+                           DECL_KIND_QUERY.replace("__DECL__", json.dumps(declaration)))
+                result = subprocess.run([*lake, "env", "lean", "--stdin"], input=program.encode(),
+                                        cwd=root, env=run_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                output = result.stdout.decode("utf-8-sig", errors="replace")
+                if result.returncode or re.search(r"\bwarning:", output, re.I):
+                    raise ValueError("Lean contract check did not pass cleanly:\n" + output)
+                axioms = axiom_report(output, declaration)
+                theorem_info = theorem_info_report(output, declaration)
 
-        if witness:
-            hypotheses = hypotheses_record(lake, root, run_env, contract_path, expected, witness,
-                                           local_modules=local_modules)
-        else:
-            hypotheses = None
-            print("Warning: no --witness was given, so nothing shows that the hypotheses of the expected "
-                  "proposition can hold. See 'Show the hypotheses can hold' in SKILL.md.", file=sys.stderr)
+            if witness:
+                hypotheses = hypotheses_record(lake, root, run_env, contract_path, expected, witness,
+                                               local_modules=local_modules)
+            else:
+                hypotheses = None
+                print("Warning: no --witness was given, so nothing shows that the hypotheses of the expected "
+                      "proposition can hold. See 'Show the hypotheses can hold' in SKILL.md.", file=sys.stderr)
 
-        stmt_modules = []
-        if statements:
-            stmt_modules = check_statements(lake, root, run_env, contract_path, expected, statements, assumes=assumes)
-        else:
-            print("Warning: no --statements path was given, so nothing checks that the expected proposition "
-                  "and its definitions are independent of the proof modules. Older atlases keep working; "
-                  "see 'Separate statements from proofs' in SKILL.md to migrate.", file=sys.stderr)
+            stmt_modules = []
+            if statements:
+                stmt_modules = check_statements(lake, root, run_env, contract_path, expected, statements, assumes=assumes)
+            else:
+                print("Warning: no --statements path was given, so nothing checks that the expected proposition "
+                      "and its definitions are independent of the proof modules. Older atlases keep working; "
+                      "see 'Separate statements from proofs' in SKILL.md to migrate.", file=sys.stderr)
 
-        # A custom source layout can hide local definitions from the fingerprint.
-        statement, defaults = (statement_record(lake, root, run_env, contract_path, expected,
-                                                local_modules=local_modules)
-                               if scoped or statements else (None, None))
-        proof_closure = (proof_closure_record(lake, root, run_env, contract_path, declaration, expected,
-                                              statement_modules=stmt_modules, local_modules=local_modules)
-                         if (not statement_only and (scoped or statements)) else None)
-        step_audit = (step_audit_record(lake, root, run_env, contract_path, declaration, expected,
-                                        item["step_map"], statement_modules=stmt_modules,
-                                        local_modules=local_modules)
-                      if (not statement_only and item["step_map"] is not None) else None)
-        reachable_mods = proof_closure.pop("_reachable_modules", None) if proof_closure else None
-        if reachable_mods:
-            reachable_paths = [p for p in ("/".join(m.split(".")) + ".lean" for m in reachable_mods)
-                               if p in initial]
-            checked_lean_loc = count_lean_loc(root, reachable_paths or [p for p in initial if p.endswith(".lean")])
-        else:
-            checked_lean_loc = count_lean_loc(root, [p for p in initial if p.endswith(".lean")])
+            # A custom source layout can hide local definitions from the fingerprint.
+            statement, defaults = (statement_record(lake, root, run_env, contract_path, expected,
+                                                    local_modules=local_modules)
+                                   if scoped or statements else (None, None))
+            proof_closure = (proof_closure_record(lake, root, run_env, contract_path, declaration, expected,
+                                                  statement_modules=stmt_modules, local_modules=local_modules)
+                             if (not statement_only and (scoped or statements)) else None)
+            step_audit = (step_audit_record(lake, root, run_env, contract_path, declaration, expected,
+                                            item["step_map"], statement_modules=stmt_modules,
+                                            local_modules=local_modules)
+                          if (not statement_only and item["step_map"] is not None) else None)
+            reachable_mods = proof_closure.pop("_reachable_modules", None) if proof_closure else None
+            if reachable_mods:
+                reachable_paths = [p for p in ("/".join(m.split(".")) + ".lean" for m in reachable_mods)
+                                   if p in initial]
+                checked_lean_loc = count_lean_loc(root, reachable_paths or [p for p in initial if p.endswith(".lean")])
+            else:
+                checked_lean_loc = count_lean_loc(root, [p for p in initial if p.endswith(".lean")])
 
-        checked_items.append((item, dict(
-            axioms=axioms,
-            theorem_info=theorem_info,
-            output=output,
-            expected_witness_proposition=expected_witness_prop,
-            hypotheses=hypotheses,
-            statement=statement,
-            defaults=defaults,
-            proof_closure=proof_closure,
-            step_audit=step_audit,
-            checked_lean_loc=checked_lean_loc,
-        )))
+            checked_items.append((item, dict(
+                axioms=axioms,
+                theorem_info=theorem_info,
+                output=output,
+                expected_witness_proposition=expected_witness_prop,
+                hypotheses=hypotheses,
+                statement=statement,
+                defaults=defaults,
+                proof_closure=proof_closure,
+                step_audit=step_audit,
+                checked_lean_loc=checked_lean_loc,
+            )))
 
     # 4. Re-verify post-check input closures and SHA-256 hashes for all claims (fresh from disk).
     post_module_cache = {}

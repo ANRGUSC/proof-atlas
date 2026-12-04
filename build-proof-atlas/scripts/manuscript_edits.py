@@ -25,14 +25,37 @@ def token(book, edits):
     return digest([edits, book.get("cleared", {})])
 
 
+def verify_original_in_tex(root, original):
+    """Verify that `original` appears verbatim in at least one bound TeX source of the project."""
+    from atlas import read_source
+    needle = original.replace("\r\n", "\n")
+    if not needle:
+        return None
+    project = read(root / "project.json", {})
+    tex_sources = project.get("tex") or []
+    if not tex_sources:
+        raise ValueError("Cannot verify original quote: project.json has no bound TeX sources")
+    for src in tex_sources:
+        haystack = read_source(root, src).decode("utf-8-sig").replace("\r\n", "\n")
+        if needle in haystack:
+            return src["path"]
+    raise ValueError(
+        "Original manuscript quote was not found verbatim in any bound TeX source "
+        "(check for shell $var expansion or typos, or pass --no-verify-original for PDF-only quotes)"
+    )
+
+
 def propose(root, key, *, claim, edition, location="", original="", replacement="",
-            reason="", status="Proposed", evidence="", review_id=None, force=False):
+            reason="", status="Proposed", evidence="", review_id=None, force=False,
+            verify_original=False):
     """Create or update a manuscript edit suggestion without disturbing cleared entries."""
     from atlas import atomic
     if not isinstance(key, str) or not key.strip():
         raise ValueError("Manuscript edit key must be a non-empty string")
     if status not in ("Suggested", "Proposed", "Draft requested", "Draft ready", "Applied"):
         raise ValueError(f"Unsupported manuscript edit status: {status}")
+    if verify_original and original:
+        verify_original_in_tex(root, original)
     with project_lock(root):
         book, _ = inventory(root)
         cleared = book.get("cleared", {})

@@ -15,7 +15,7 @@ import tarfile
 import tempfile
 from urllib.request import Request, urlopen
 
-from atlas import build, inventory
+from atlas import build, inventory, parse_source_map_specs
 
 
 ID = r"(?:\d{4}\.\d{4,5}|[a-z][a-z0-9.-]*/\d{7})"
@@ -179,6 +179,41 @@ def parse_newtheorems(text):
     return results
 
 
+def scan_algorithm_candidates(text, filename):
+    """Scan verbatim TeX for `\\begin{algorithm}` blocks and emit candidate `extra_claims` entries."""
+    clean = re.sub(r"(?<!\\)%[^\n]*", lambda m: " " * len(m[0]), text)
+    candidates = []
+    for match in re.finditer(r"\\begin\{(algorithm\*?)\}(?:\s*\[[^\]]*\])?", clean):
+        env = match.group(1)
+        end_tag = r"\end{" + env + "}"
+        end = clean.find(end_tag, match.end())
+        if end < 0:
+            continue
+        start_line = text.count("\n", 0, match.start()) + 1
+        end_line = text.count("\n", 0, end + len(end_tag)) + 1
+        body = clean[match.end():end]
+        cap_match = re.search(r"\\caption(?:\s*\[[^\]]*\])?\s*", body)
+        title = f"Algorithm (L{start_line})"
+        if cap_match:
+            raw_cap, _ = _read_braced(body, cap_match.end())
+            if raw_cap:
+                cleaned = _strip_tex_formatting(raw_cap)
+                if cleaned:
+                    title = cleaned
+        lbl_match = re.search(r"\\label\{([^}]+)\}", body)
+        cid = lbl_match.group(1).strip() if lbl_match and lbl_match.group(1).strip() else f"alg:line{start_line}"
+        candidates.append(dict(
+            id=cid,
+            kind="proposition",
+            title=title,
+            file=filename,
+            start_line=start_line,
+            end_line=end_line,
+            adjacent_proof=False,
+        ))
+    return candidates
+
+
 def pdf_pages(path):
     tool = shutil.which("pdftotext")
     if tool:
@@ -199,18 +234,90 @@ def pdf_pages(path):
         return [page.get_text() for page in doc]
 
 
+def _statement_anchor_words(excerpt, kind, limit=6):
+    """Extract opening plain-text alphabetic words from a TeX claim statement for PDF disambiguation."""
+    body = active(excerpt)
+    body = re.sub(r"^\s*\\begin\{" + re.escape(kind) + r"\}(?:\s*\[[^\]]*\])?", "", body, count=1)
+    body = body.split(r"\begin{proof}", 1)[0]
+    body = body.split(r"\end{" + kind + "}", 1)[0]
+    body = re.sub(r"\\label\{[^}]*\}", " ", body)
+    # Remove inline and display math spans so prose words remain intact.
+    body = re.sub(r"\\begin\{(?:align|equation|gather|multline|eqnarray)\*?\}.*?\\end\{(?:align|equation|gather|multline|eqnarray)\*?\}", " ", body, flags=re.S)
+    body = re.sub(r"\\\[.*?\\\]", " ", body, flags=re.S)
+    body = re.sub(r"\\\(.*?\\\)", " ", body, flags=re.S)
+    body = re.sub(r"\$\$.*?\$\$", " ", body, flags=re.S)
+    body = re.sub(r"\$[^$]*\$", " ", body)
+    body = _strip_tex_formatting(body)
+    body = re.sub(r"\\[A-Za-z@]+\*?(?:\[[^\]]*\])?", " ", body)
+    words = [w.lower() for w in re.findall(r"[A-Za-z]{3,}", body)]
+    return words[:limit]
+
+
+def _matches_anchors(snippet, anchors, min_hits):
+    """Return True if at least `min_hits` anchor words appear in order in `snippet`."""
+    if not anchors or min_hits <= 0:
+        return True
+    lower = snippet.lower()
+    pos, hits = 0, 0
+    for word in anchors:
+        m = re.search(r"\b" + re.escape(word) + r"\b", lower[pos:])
+        if m:
+            hits += 1
+            pos += m.end()
+            if hits >= min_hits:
+                return True
+    return False
+
+
 def identify(claims, pages, names):
     notes, candidates = {}, []
     labels = {c["id"] for c in claims}
     normalized = [" ".join(re.sub(r"(?<=\w)-\s*\n\s*(?=\w)", "", p).split()) for p in pages]
+    kind_counts = {}
     for c in claims:
         key = c["id"]
+        printed = names.get(c["kind"], c["kind"].title())
+        kind_counts[printed] = kind_counts.get(printed, 0) + 1
+        seq_num = kind_counts[printed]
         heading = " ".join(c["title"].split())
-        pattern = re.compile(r"\b(" + re.escape(names[c["kind"]]) +
-                             r"\s+[\d.]*\d)\s*\(\s*" + re.escape(heading) + r"\s*\)", re.I)
-        matches = [(page, m[1]) for page, s in enumerate(normalized, 1) for m in pattern.finditer(s)]
-        if len(matches) == 1:
-            page, ref = matches[0]
+        matched = None
+        # Pass 1: explicit parenthesized theorem title, e.g. "Theorem 1 (Main Bound)".
+        if heading and heading != key:
+            pattern = re.compile(
+                r"\b(" + re.escape(printed) + r"\s+(?:[A-Za-z]\.|[\d.]+)*\d)\s*\(\s*"
+                + re.escape(heading) + r"\s*\)", re.I,
+            )
+            matches = [(page, m[1]) for page, s in enumerate(normalized, 1) for m in pattern.finditer(s)]
+            if len(matches) == 1:
+                matched = matches[0]
+        # Pass 2: un-titled / IEEEtran-style headings, e.g. "Lemma 1. Let ..." or "Theorem 3.2: For ...".
+        if matched is None and normalized:
+            anchors = _statement_anchor_words(c.get("excerpt", ""), c["kind"])
+            seq_pat = re.compile(r"\b(" + re.escape(printed) + r"\s+" + str(seq_num) + r")\s*[.:]\s+", re.I)
+            seq_hits = [
+                (page, m.group(1), s[m.end():m.end() + 260])
+                for page, s in enumerate(normalized, 1)
+                for m in seq_pat.finditer(s)
+            ]
+            if seq_hits:
+                min_hits = min(2, len(anchors))
+                filtered = [(p, ref) for p, ref, snip in seq_hits if _matches_anchors(snip, anchors, min_hits)]
+                if len(filtered) == 1:
+                    matched = filtered[0]
+            if matched is None and len(anchors) >= 3:
+                broad_pat = re.compile(
+                    r"\b(" + re.escape(printed) + r"\s+(?:[A-Za-z0-9]+\.)*\d+)\s*[.:]\s+", re.I,
+                )
+                broad_hits = [
+                    (page, m.group(1))
+                    for page, s in enumerate(normalized, 1)
+                    for m in broad_pat.finditer(s)
+                    if _matches_anchors(s[m.end():m.end() + 260], anchors, min(3, len(anchors)))
+                ]
+                if len(broad_hits) == 1:
+                    matched = broad_hits[0]
+        if matched is not None:
+            page, ref = matched
             notes[key] = dict(reference=ref, page=page)
         if c["adjacent_proof"]:
             proof = active(c["excerpt"]).split(r"\begin{proof}", 1)[-1]
@@ -273,11 +380,22 @@ def prepare(args, root):
             names[env] = printed
             if env.casefold() != canonical:
                 env_kinds[env] = canonical
-    per_file, sources = {}, []
+    source_mappings = parse_source_map_specs(getattr(args, "source_map", None))
+    matched_mappings = set()
+    per_file, sources, algo_candidates = {}, [], []
     for name in order:
         info = record_file("tex/" + name, files[name])
         sources.append(info)
-        per_file[name] = list(inventory(files[name].decode("utf-8-sig"), info["path"], sorted(names)))
+        decoded = files[name].decode("utf-8-sig")
+        per_file[name] = list(inventory(
+            decoded, info["path"], sorted(names),
+            source_mappings=source_mappings or None, matched_mappings=matched_mappings,
+        ))
+        algo_candidates.extend(scan_algorithm_candidates(decoded, info["path"]))
+    if source_mappings:
+        unused = sorted(set(source_mappings) - matched_mappings)
+        if unused:
+            raise ValueError(f"source_mappings has unmatched key(s): {', '.join(unused)}")
     def manuscript_order(name):
         events = [(c["line"], False, c) for c in per_file[name]] + [
             (line, True, child) for line, child in includes[name]]
@@ -293,6 +411,7 @@ def prepare(args, root):
     notes, candidates = identify(claims, pages, names)
     save(root/"reader.json", dict(schema_version=1, claims=notes, dependencies=[]))
     save(root/"import-review.json", dict(candidate_dependencies=candidates,
+         candidate_extra_claims=algo_candidates,
          unmatched_pages=[c["id"] for c in claims if c["id"] not in notes],
          source_order_to_review=order, unvisited_tex=sorted(set(files)-set(order))))
     project_doc = dict(schema_version=1, title=" ".join(title.split()),
@@ -302,6 +421,8 @@ def prepare(args, root):
          claim_order=[c["id"] for c in claims], hosting={"decision":"pending"}, reader="reader.json", work={})
     if env_kinds:
         project_doc["environment_kinds"] = env_kinds
+    if source_mappings:
+        project_doc["source_mappings"] = source_mappings
     save(root/"project.json", project_doc)
     build(root)
     print(f"{len(notes)}/{len(claims)} unique PDF headings; {len(candidates)} dependency candidates.")
@@ -317,6 +438,8 @@ def main():
     parser.add_argument("--citation-details", help="Publication details following the edition, such as its date")
     parser.add_argument("--archive", type=Path)
     parser.add_argument("--pdf", type=Path)
+    parser.add_argument("--source-map", action="append", default=[],
+                        help="Stable mapping PATH:LINE=CLAIM_ID for an unlabeled theorem environment (repeatable)")
     parser.add_argument("--init-existing", action="store_true",
                         help="Initialize Proof Atlas inside an existing directory (fails if project.json already exists)")
     args = parser.parse_args()

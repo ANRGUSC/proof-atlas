@@ -103,11 +103,13 @@ def read_source(root, record):
     return data
 
 
-def inventory(text, filename, envs):
+def inventory(text, filename, envs, *, source_mappings=None, matched_mappings=None):
     # Blank comments in place so offsets still point into the original source.
     clean = re.sub(r"(?<!\\)%[^\n]*", lambda m: " " * len(m[0]), text)
     names = "|".join(re.escape(name) for name in envs)
     opening = re.compile(r"\\begin\{(" + names + r")\}(?:\s*\[([^\]]*)\])?")
+    if source_mappings is not None and not isinstance(source_mappings, dict):
+        raise ValueError("source_mappings must be a JSON object mapping 'path:line' to claim ID or {id, title}")
     for start in opening.finditer(clean):
         kind, title = start.groups()
         end_tag = r"\end{" + kind + "}"
@@ -116,8 +118,30 @@ def inventory(text, filename, envs):
         if end < 0:
             raise ValueError(f"{filename}:{line}: missing {end_tag}")
         bind = re.match(r"\s*\\label\{([^}]+)\}", clean[start.end():end])
-        if not bind:
-            raise ValueError(f"{filename}:{line}: assign a stable source mapping for this unlabeled claim")
+        mapped_title = None
+        if bind:
+            cid = bind[1]
+        else:
+            key = f"{filename}:{line}"
+            entry = (source_mappings or {}).get(key)
+            if isinstance(entry, str) and entry.strip():
+                cid = entry.strip()
+            elif isinstance(entry, dict) and isinstance(entry.get("id"), str) and entry["id"].strip():
+                cid = entry["id"].strip()
+                if entry.get("title") is not None:
+                    if not isinstance(entry["title"], str) or not entry["title"].strip():
+                        raise ValueError(f"source_mappings[{key}]: title must be a non-empty string")
+                    mapped_title = entry["title"].strip()
+            else:
+                body_head = clean[start.end():end].split(r"\begin{proof}", 1)[0]
+                inner = re.search(r"\\label\{([^}]+)\}", body_head) or re.search(r"\\label\{([^}]+)\}", clean[start.end():end])
+                suggested = inner[1].strip() if inner and inner[1].strip() else f"{kind}_line{line}"
+                raise ValueError(
+                    f"{filename}:{line}: assign a stable source mapping for this unlabeled claim "
+                    f"(hint: pass --source-map {key}={suggested})"
+                )
+            if matched_mappings is not None:
+                matched_mappings.add(key)
         stop = end + len(end_tag)
         proof = re.match(r"\s*\\begin\{proof\}.*?\\end\{proof\}", clean[stop:], re.S)
         if proof:
@@ -129,14 +153,15 @@ def inventory(text, filename, envs):
             if next_proof and next_proof.start() <= 1200:
                 between = tail[:next_proof.start()]
                 env_guard = re.search(r"\\(?:section|subsection|subsubsection|chapter|appendix)\b|\\begin\{(?:" + names + r")\}", between)
-                ref_pat = re.compile(r"\\(?:ref|cref|Cref|autoref)\{\s*" + re.escape(bind[1]) + r"\s*\}")
+                ref_pat = re.compile(r"\\(?:ref|cref|Cref|autoref)\{\s*" + re.escape(cid) + r"\s*\}")
                 proof_head = next_proof.group(1)[:200]
                 if not env_guard and ref_pat.search(proof_head):
                     proof = next_proof
                     stop += next_proof.end()
-        title = re.sub(r"\s*\\cite\{[^}]+\}", "", title or bind[1])
-        yield dict(id=bind[1], kind=kind, title=title, file=filename, line=line,
-                   excerpt=text[start.start():stop], adjacent_proof=bool(proof))
+        nested_proof = bool(re.search(r"\\begin\{proof\}.*?\\end\{proof\}", clean[start.end():end], re.S))
+        title = re.sub(r"\s*\\cite\{[^}]+\}", "", mapped_title or title or cid)
+        yield dict(id=cid, kind=kind, title=title, file=filename, line=line,
+                   excerpt=text[start.start():stop], adjacent_proof=bool(proof) or nested_proof)
 
 
 def claim_url(label):
@@ -281,8 +306,63 @@ def _ci_claim_status(audit, receipt_bytes, ci, cid):
 
 def manuscript_claims(root, p):
     claims = []
+    source_mappings = p.get("source_mappings")
+    matched_mappings = set()
+    texts = {}
     for source in p["tex"]:
-        claims.extend(inventory(read_source(root, source).decode("utf-8-sig"), source["path"], p["environments"]))
+        decoded = read_source(root, source).decode("utf-8-sig")
+        texts[source["path"]] = decoded
+        claims.extend(inventory(
+            decoded, source["path"], p["environments"],
+            source_mappings=source_mappings, matched_mappings=matched_mappings,
+        ))
+    if source_mappings:
+        unused = sorted(set(source_mappings) - matched_mappings)
+        if unused:
+            raise ValueError(f"source_mappings has unmatched key(s): {', '.join(unused)}")
+    extra = p.get("extra_claims")
+    if extra is not None:
+        if not isinstance(extra, list):
+            raise ValueError("extra_claims must be a list of verbatim manuscript claim entries")
+        for idx, spec in enumerate(extra):
+            if not isinstance(spec, dict):
+                raise ValueError(f"extra_claims[{idx}] must be an object")
+            cid = spec.get("id")
+            kind = spec.get("kind")
+            title = spec.get("title")
+            fname = spec.get("file")
+            start_line = spec.get("start_line")
+            end_line = spec.get("end_line")
+            if not isinstance(cid, str) or not cid.strip():
+                raise ValueError(f"extra_claims[{idx}]: id must be a non-empty string")
+            if not isinstance(kind, str) or not kind.strip():
+                raise ValueError(f"extra_claims[{idx}] ({cid}): kind must be a non-empty string")
+            if not isinstance(title, str) or not title.strip():
+                raise ValueError(f"extra_claims[{idx}] ({cid}): title must be a non-empty string")
+            if fname not in texts:
+                raise ValueError(f"extra_claims[{idx}] ({cid}): file '{fname}' is not in bound tex sources")
+            lines = texts[fname].splitlines()
+            if (type(start_line) is not int or type(end_line) is not int
+                    or start_line < 1 or end_line < start_line or end_line > len(lines)):
+                raise ValueError(
+                    f"extra_claims[{idx}] ({cid}): invalid line range {start_line}..{end_line} "
+                    f"for {fname} ({len(lines)} lines)"
+                )
+            excerpt = "\n".join(lines[start_line - 1 : end_line])
+            claims.append(dict(
+                id=cid.strip(),
+                kind=kind.strip(),
+                title=title.strip(),
+                file=fname,
+                line=start_line,
+                excerpt=excerpt,
+                adjacent_proof=bool(spec.get("adjacent_proof", False)),
+            ))
+    seen = set()
+    for c in claims:
+        if c["id"] in seen:
+            raise ValueError(f"Duplicate claim id in manuscript inventory: {c['id']}")
+        seen.add(c["id"])
     return claims
 
 
@@ -3026,8 +3106,26 @@ def generate_challenge_harness(root, *, package=None, write=True, check_only=Fal
     return report
 
 
+def parse_source_map_specs(specs):
+    """Parse repeatable `PATH:LINE=CLAIM_ID` CLI arguments into a source_mappings dict."""
+    mappings = {}
+    for spec in specs or ():
+        if "=" not in spec:
+            raise ValueError(f"Invalid --source-map '{spec}'; expected PATH:LINE=CLAIM_ID")
+        key, cid = spec.split("=", 1)
+        key, cid = key.strip(), cid.strip()
+        if ":" not in key or not cid:
+            raise ValueError(f"Invalid --source-map '{spec}'; expected PATH:LINE=CLAIM_ID")
+        path_part, line_part = key.rsplit(":", 1)
+        if not path_part.strip() or not line_part.isdigit() or int(line_part) < 1:
+            raise ValueError(f"Invalid --source-map '{spec}'; line must be a positive integer")
+        mappings[f"{path_part.strip()}:{int(line_part)}"] = cid
+    return mappings
+
+
 def init_project(root, *, tex_paths, pdf_path, title, edition="", publication="",
-                 authors=(), citation_details="", environments=(), force=False):
+                 authors=(), citation_details="", environments=(), source_mappings=None,
+                 extra_claims=None, force=False):
     """Bootstrap project.json, reader.json, and import-review.json in place inside an existing repo."""
     import import_arxiv
 
@@ -3073,9 +3171,12 @@ def init_project(root, *, tex_paths, pdf_path, title, edition="", publication=""
         if extra_env and extra_env not in names:
             names[extra_env] = extra_env.title()
 
-    claims = []
-    for src in sources:
-        claims.extend(inventory(texts[src["path"]], src["path"], sorted(names)))
+    probe_project = dict(tex=sources, environments=sorted(names))
+    if source_mappings:
+        probe_project["source_mappings"] = dict(source_mappings)
+    if extra_claims:
+        probe_project["extra_claims"] = list(extra_claims)
+    claims = manuscript_claims(root, probe_project)
     if not claims:
         raise ValueError("No labeled theorem-like environments found; supply custom --env names or check \\label{...} tags")
 
@@ -3107,6 +3208,10 @@ def init_project(root, *, tex_paths, pdf_path, title, edition="", publication=""
         project_doc["publication"] = publication
     if env_kinds:
         project_doc["environment_kinds"] = env_kinds
+    if source_mappings:
+        project_doc["source_mappings"] = dict(source_mappings)
+    if extra_claims:
+        project_doc["extra_claims"] = list(extra_claims)
 
     atomic(root / "reader.json", (json.dumps(reader_doc, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
     atomic(root / "import-review.json", (json.dumps(import_review, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
@@ -3308,6 +3413,13 @@ def release_check(root):
     ver_ok = (root / "dist" / "VERIFICATION.md").is_file()
     add("verification_manifest", ver_ok,
         "dist/VERIFICATION.md present" if ver_ok else "Missing dist/VERIFICATION.md (run `atlas.py manifest .`)")
+
+    lessons_candidates = ("lessons-learned.md", "LESSONS_LEARNED.md", "proof-atlas-lessons.md")
+    lessons_found = next((name for name in lessons_candidates if (root / name).is_file()), None)
+    add("lessons_learned", bool(lessons_found),
+        f"{lessons_found} present" if lessons_found
+        else "No lessons-learned.md present (recommended by default to capture corrective feedback for Proof Atlas)",
+        required=False)
 
     tags = []
     if (root / ".git").exists():
@@ -3785,7 +3897,7 @@ def build(root, *, ci_receipt=None, commit=None, artifact_id=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=["init", "build", "assemble", "challenge", "manifest", "handoff", "release-check", "approve", "review", "review-inputs", "compare", "review-work"])
+    parser.add_argument("operation", choices=["init", "build", "assemble", "challenge", "manifest", "handoff", "release-check", "approve", "review", "review-inputs", "compare", "review-work", "add-edit"])
     parser.add_argument("project", type=Path)
     parser.add_argument("claims", nargs="*", help="approve: claim labels (default: every closed claim awaiting approval)")
     parser.add_argument("--by", help="approve: the author approving the statements. Only the author runs approve")
@@ -3797,6 +3909,7 @@ if __name__ == "__main__":
     parser.add_argument("--author", action="append", default=[], help="init: author name in citation order (repeatable)")
     parser.add_argument("--citation-details", default="", help="init: publication date or venue details")
     parser.add_argument("--env", action="append", default=[], help="init: additional LaTeX theorem environment name (repeatable)")
+    parser.add_argument("--source-map", action="append", default=[], help="init: stable mapping PATH:LINE=CLAIM_ID for an unlabeled theorem environment (repeatable)")
     parser.add_argument("--force", action="store_true", help="init: overwrite an existing project.json")
     parser.add_argument("--package", help="assemble/challenge: limit generation to one project-relative Lean package")
     parser.add_argument("--audit", action="store_true", help="assemble: audit each assembled claim and update project.json")
@@ -3813,10 +3926,18 @@ if __name__ == "__main__":
     parser.add_argument("--require-ci",action="store_true",help="review-work: verify receipt coverage for the current checkout commit")
     parser.add_argument("--format",choices=["text","markdown","latex","json"],default="text",help="manifest/handoff: output format printed to stdout")
     parser.add_argument("--propose-edit",action="store_true",help="manifest: propose a synchronized manuscript-edits.json entry with the LaTeX scope snippet")
-    parser.add_argument("--edit-location",default="",help="manifest --propose-edit: manuscript section/location for the proposed scope edit")
-    parser.add_argument("--edit-original",default="",help="manifest --propose-edit: quoted manuscript text being clarified or replaced")
-    parser.add_argument("--edit-reason",default="",help="manifest --propose-edit: rationale for the manuscript scope edit")
-    parser.add_argument("--edit-claim",default="manuscript",help="manifest --propose-edit: claim label or 'manuscript' for paper-wide scope")
+    parser.add_argument("--key",default="",help="add-edit: stable manuscript edit key in manuscript-edits.json")
+    parser.add_argument("--edit-location",default="",help="manifest/add-edit: manuscript section/location for the proposed edit")
+    parser.add_argument("--edit-original",default="",help="manifest/add-edit: quoted manuscript text being clarified or replaced")
+    parser.add_argument("--edit-original-file",type=Path,help="add-edit: UTF-8 file containing the verbatim original manuscript text")
+    parser.add_argument("--edit-replacement",default="",help="add-edit: proposed replacement manuscript text")
+    parser.add_argument("--edit-replacement-file",type=Path,help="add-edit: UTF-8 file containing the proposed replacement text")
+    parser.add_argument("--edit-reason",default="",help="manifest/add-edit: rationale for the manuscript edit")
+    parser.add_argument("--edit-claim",default="manuscript",help="manifest/add-edit: claim label or 'manuscript' for paper-wide scope")
+    parser.add_argument("--edit-status",default="Proposed",choices=["Suggested","Proposed","Draft requested","Draft ready","Applied"],help="add-edit: manuscript edit status")
+    parser.add_argument("--edit-evidence",default="",help="add-edit: draft path or revision URL")
+    parser.add_argument("--edit-review-id",default=None,help="add-edit: originating review event ID")
+    parser.add_argument("--no-verify-original",action="store_true",help="add-edit: skip verifying that --edit-original appears verbatim in bound TeX sources")
     args = parser.parse_args()
     try:
         if args.operation == "init":
@@ -3830,6 +3951,7 @@ if __name__ == "__main__":
                 authors=args.author,
                 citation_details=args.citation_details,
                 environments=args.env,
+                source_mappings=parse_source_map_specs(args.source_map),
                 force=args.force,
             )
             print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -3932,6 +4054,42 @@ if __name__ == "__main__":
                 raise ValueError("Supply one claim label and --readings FILE")
             reviews.save_comparison(args.project.resolve(),args.claims[0],json.loads(args.readings.read_bytes()))
             build_local(args.project.resolve())
+        elif args.operation == "add-edit":
+            root_path = args.project.resolve()
+            if not args.key.strip():
+                raise ValueError("Supply --key for add-edit")
+            if args.edit_original and args.edit_original_file:
+                raise ValueError("Use either --edit-original or --edit-original-file, not both")
+            if args.edit_replacement and args.edit_replacement_file:
+                raise ValueError("Use either --edit-replacement or --edit-replacement-file, not both")
+            original = (args.edit_original_file.read_text(encoding="utf-8-sig")
+                        if args.edit_original_file else args.edit_original)
+            replacement = (args.edit_replacement_file.read_text(encoding="utf-8-sig")
+                           if args.edit_replacement_file else args.edit_replacement)
+            proj = reviews.read(root_path / "project.json", {})
+            edition = args.edition or proj.get("edition", "")
+            if not edition:
+                raise ValueError("Supply --edition or configure edition in project.json")
+            key, entry, changed = manuscript_edits.propose(
+                root_path,
+                args.key,
+                claim=args.edit_claim,
+                edition=edition,
+                location=args.edit_location,
+                original=original,
+                replacement=replacement,
+                reason=args.edit_reason,
+                status=args.edit_status,
+                evidence=args.edit_evidence,
+                review_id=args.edit_review_id,
+                force=args.force,
+                verify_original=bool(original) and not args.no_verify_original,
+            )
+            import io
+            from contextlib import redirect_stdout
+            with redirect_stdout(io.StringIO()):
+                build_local(root_path)
+            print(json.dumps({"key": key, "updated": changed, "entry": entry}, ensure_ascii=False, indent=2))
         else:
             build(args.project.resolve(), ci_receipt=args.ci_receipt, commit=args.commit, artifact_id=args.artifact_id)
     except (ValueError, KeyError, OSError) as exc:
