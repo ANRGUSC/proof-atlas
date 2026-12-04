@@ -3,7 +3,7 @@
 Proof Atlas is a skill for turning a mathematics paper into a website where readers can follow a theorem from its manuscript statement to its Lean proof and inspect the evidence that the proof checked. The explorer and progress dashboard are available from the first build and update as the formalization advances. [Explore a finished atlas](https://anrgusc.github.io/markov-block-hierarchy-proof-atlas/).
 
 - **Companion Auditor:** [**cLEANsheet**](https://anrgusc.github.io/cLEANsheet/) ([GitHub](https://github.com/ANRGUSC/cLEANsheet)) — deterministic, zero-LLM static hygiene & clean-room kernel auditor for Lean 4 repositories.
-- **Research Basis:** Partly inspired by **Moeller & Krishnamachari (2026)**, [*Lean Adoption in Engineering Research*](https://github.com/ANRGUSC/lean-engineering-study/releases/download/papers-latest/lean-adoption-2026.pdf) ([GitHub & Replication Archive](https://github.com/ANRGUSC/lean-engineering-study)).
+- **Related Research:** **Moeller & Krishnamachari (2026)**, [*Lean Adoption in Engineering Research*](https://github.com/ANRGUSC/lean-engineering-study/releases/download/papers-latest/lean-adoption-2026.pdf) ([GitHub & Replication Archive](https://github.com/ANRGUSC/lean-engineering-study)).
 
 [![The Markov paper’s Folio homepage, showing its featured variance-limit theorem, a manuscript figure, and a contents list with GitHub verification badges.](docs/markov-folio.png)](https://anrgusc.github.io/markov-block-hierarchy-proof-atlas/)
 
