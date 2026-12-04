@@ -13,7 +13,10 @@ import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
+
+CLEANSHEET_BASE_URL = "https://anrgusc.github.io/cLEANsheet/"
+_GITHUB_REPO_RE = re.compile(r"^https?://github\.com/([^/]+)/([^/]+?)(?:\.git)?/?$", re.I)
 
 NO_EXAMPLE = "No checked example shows the hypotheses can hold"
 HEADLINE_KINDS = frozenset({"theorem", "thm", "corollary", "cor", "coro", "proposition", "prop", "main"})
@@ -1494,6 +1497,27 @@ def _latex_escape(text):
     return "".join(replacements.get(ch, ch) for ch in str(text))
 
 
+def _build_cleansheet_url(repo_url, *, visibility="", commit="", pkg_dirs=()):
+    """Build a direct cLEANsheet audit URL for a public GitHub repository, or empty string otherwise."""
+    if not repo_url or visibility == "private":
+        return ""
+    match = _GITHUB_REPO_RE.match(repo_url.strip())
+    if not match:
+        return ""
+    slug = f"{match.group(1)}/{match.group(2)}"
+    params = [("repo", slug)]
+    if commit:
+        params.append(("ref", commit))
+    non_root_pkgs = sorted({
+        Path(p).as_posix().strip("/")
+        for p in pkg_dirs
+        if p and Path(p).as_posix().strip("/") not in ("", ".")
+    })
+    if len(non_root_pkgs) == 1:
+        params.append(("subdir", non_root_pkgs[0]))
+    return f"{CLEANSHEET_BASE_URL}?{urlencode(params)}"
+
+
 def _collect_pinned_metadata(root, project, records, ci):
     """Collect pinned toolchain, Mathlib SHA, external packages, axioms, statement digests, and URLs."""
     from audit_lean import axiom_profile as format_axiom_profile, external_packages as read_external_packages
@@ -1574,6 +1598,12 @@ def _collect_pinned_metadata(root, project, records, ci):
     ci_commit = ci["commit"] if ci else ""
     ci_run_url = (f"{repo_url}/actions/runs/{ci['run_id']}/attempts/{ci['attempt']}"
                   if ci and repo_url else "")
+    cleansheet_url = _build_cleansheet_url(
+        repo_url,
+        visibility=hosting.get("visibility", ""),
+        commit=ci_commit,
+        pkg_dirs=pkg_dirs,
+    )
     ci_level = ci.get("ci_level", "standard") if ci else None
     kernels_checked = []
     if ci:
@@ -1601,6 +1631,7 @@ def _collect_pinned_metadata(root, project, records, ci):
         atlas_url=atlas_url,
         site_url=site_url,
         repository_url=repo_url,
+        cleansheet_url=cleansheet_url,
         hosting_decision=hosting.get("decision", "pending"),
         lean_ci=hosting.get("lean_ci", "not configured"),
         lean_ci_level=lean_ci_level(project),
@@ -1878,6 +1909,11 @@ def _render_manifest_markdown(project, records, summary, caveats, backlog, pinne
         lines.append("- **Proof Atlas URL:** Local-only (not publicly hosted)")
     if pinned["repository_url"] and pinned["repository_url"] != pinned["atlas_url"]:
         lines.append(f"- **Repository:** {pinned['repository_url']}")
+    if pinned.get("cleansheet_url"):
+        lines.append(
+            f"- **Independent hygiene audit:** [Audit on cLEANsheet]({pinned['cleansheet_url']}) "
+            "(deterministic static & clean-room Lean 4 auditor)"
+        )
     if pinned["ci_run_url"]:
         kernels_md = ", ".join(f"`{k}`" for k in (pinned.get("kernels_checked") or ["lean-kernel"]))
         lines.append(

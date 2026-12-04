@@ -748,6 +748,34 @@ class Phase4ManifestAndBacklog(unittest.TestCase):
             self.assertEqual(p3[0]["claim"], "t")
             self.assertIn("D < D₀", p3[0]["open_discrepancy"])
 
+    def test_manifest_includes_cleansheet_link_for_public_github_repo_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ci_path, commit = self._build_fixture(root, profile="thorough")
+            proj = json.loads((root / "project.json").read_text(encoding="utf-8"))
+            repo_url = proj["hosting"]["repository"]
+            slug = repo_url.removeprefix("https://github.com/").replace("/", "%2F")
+
+            pub_ci = atlas.manifest(root, ci_receipt=ci_path, commit=commit)
+            expected_ci_url = (
+                f"https://anrgusc.github.io/cLEANsheet/?repo={slug}&ref={commit}&subdir=lean"
+            )
+            self.assertEqual(pub_ci["pinned"]["cleansheet_url"], expected_ci_url)
+            self.assertIn(f"[Audit on cLEANsheet]({expected_ci_url})", pub_ci["markdown"])
+
+            # Without a CI receipt, still links the public repo and package subdir (without ref).
+            pub_local = atlas.manifest(root)
+            expected_local_url = f"https://anrgusc.github.io/cLEANsheet/?repo={slug}&subdir=lean"
+            self.assertEqual(pub_local["pinned"]["cleansheet_url"], expected_local_url)
+            self.assertIn(f"[Audit on cLEANsheet]({expected_local_url})", pub_local["markdown"])
+
+            # Private repositories must not emit a public cLEANsheet audit URL.
+            proj["hosting"]["visibility"] = "private"
+            (root / "project.json").write_text(json.dumps(proj), encoding="utf-8")
+            priv = atlas.manifest(root, ci_receipt=ci_path, commit=commit)
+            self.assertEqual(priv["pinned"]["cleansheet_url"], "")
+            self.assertNotIn("Audit on cLEANsheet", priv["markdown"])
+
 
 if __name__ == "__main__":
     unittest.main()

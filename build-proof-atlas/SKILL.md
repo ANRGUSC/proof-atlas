@@ -40,6 +40,7 @@ Check the pinned manuscript's abstract, introduction, conclusion, and footnotes 
 Before publishing or tagging a completed GitHub Proof Atlas repository, run `python <skill>/scripts/atlas.py release-check PROJECT [--check]` and ensure the repository's front door is complete:
 - **Root `README.md`:** include GitHub Actions Lean CI badge/link (when CI is enabled), a concise Verification Manifest summary, the live Proof Atlas URL, exact local `lake build` (and `leanchecker` / checker) reproduction commands, a summary of any documented manuscript discrepancies/edits, and an explicit **AI-use / model provenance disclosure**.
 - **Archival metadata:** include root `LICENSE` and `CITATION.cff`, and ensure `dist/VERIFICATION.md` is current.
+- **Independent hygiene audit (optional, recommended for public GitHub repos):** run the published repository through the companion zero-LLM auditor [**cLEANsheet**](https://anrgusc.github.io/cLEANsheet/) (direct link emitted in `dist/VERIFICATION.md`) to check static hygiene and optionally earn a Sigstore-attested `Verified Gold` clean-room badge.
 - **Immutable release tag:** once GitHub Actions CI passes on `main`, tag an immutable release (e.g., `v1.0.0`).
 
 ### Atomic Git commits & Context-Budget Handoff (~40% rule)
