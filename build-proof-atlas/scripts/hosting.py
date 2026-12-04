@@ -7,7 +7,7 @@ import re
 import subprocess
 import sys
 
-from atlas import atomic
+from atlas import atomic, proof_work_profile
 
 
 def command(args, cwd, check=True):
@@ -186,7 +186,7 @@ def main():
         project["hosting"] = choice
         atomic(path, (json.dumps(project, indent=2, ensure_ascii=False)+"\n").encode())
     print(json.dumps(choice, indent=2))
-    profile = (project.get("proof_work") or {}).get("profile") or "thorough"
+    profile = proof_work_profile(project)
     if choice.get("decision") == "pending":
         print("Ask the author where to host this paper's explorer and dashboard. Continue local work while waiting.")
     elif choice.get("repository") and not choice.get("lean_ci"):
